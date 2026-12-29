@@ -382,6 +382,7 @@ def extend_agent_step(
     )
 
     state.STEP_FILE_READS.clear()
+    state.STEP_FILE_READ_META.clear()
     state.STEP_PATCH_FAILURES.clear()
 
     try:

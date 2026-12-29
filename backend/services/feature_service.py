@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -140,7 +141,13 @@ def _spawn_child_task(feature_id: str, child_raw: Dict[str, Any]) -> Dict[str, A
     match_result = find_same_request_match(child_payload, pool=pool)
     if match_result:
         match, score, reasons = match_result
-        apply_same_request_reuse(feature, match, score=score, reasons=reasons)
+        apply_same_request_reuse(
+            feature,
+            match,
+            score=score,
+            reasons=reasons,
+            duplicate=child_payload,
+        )
         if feature:
             _link_child_to_feature(feature, match)
         add_system_log(
@@ -513,6 +520,10 @@ def _normalize_plan_child(raw: Dict[str, Any]) -> Dict[str, Any]:
     ac = raw.get("acceptanceCriteria")
     if not isinstance(ac, list):
         ac = raw.get("acceptance_criteria") if isinstance(raw.get("acceptance_criteria"), list) else []
+    owning_raw = str(raw.get("owningFile") or raw.get("owning_file") or "").strip()
+    new_file = raw.get("newFile")
+    if new_file is None:
+        new_file = raw.get("new_file")
     return {
         "title": str(raw.get("title") or "Untitled task").strip(),
         "description": str(raw.get("description") or "").strip(),
@@ -527,7 +538,71 @@ def _normalize_plan_child(raw: Dict[str, Any]) -> Dict[str, Any]:
         "workType": raw.get("workType") or raw.get("work_type") or "implementation",
         "requiresDev": raw.get("requiresDev", raw.get("requires_dev", True)),
         "requiresQa": raw.get("requiresQa", raw.get("requires_qa", True)),
+        "owningFile": owning_raw,
+        "newFile": bool(new_file) if new_file is not None else False,
     }
+
+
+def _union_ac_strings(existing: List[str], extra: List[str]) -> List[str]:
+    seen: set = set()
+    out: List[str] = []
+    for item in list(existing or []) + list(extra or []):
+        text = str(item or "").strip()
+        if not text:
+            continue
+        key = re.sub(r"\s+", " ", text.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(text)
+    return out
+
+
+def _plan_child_with_owning_file(
+    child: Dict[str, Any],
+    *,
+    epic_title: str,
+    outline: str,
+) -> Dict[str, Any]:
+    from backend.services.owning_file import derive_owning_file_for_plan_child, stamp_owning_file_on_task
+
+    payload = dict(child)
+    hint = str(payload.get("title") or epic_title)
+    if not payload.get("owningFile"):
+        path, is_new = derive_owning_file_for_plan_child(hint, epic_title, outline=outline)
+        payload["owningFile"] = path
+        payload["newFile"] = is_new
+    stamp_owning_file_on_task(payload)
+    return payload
+
+
+def _collapse_plan_children_by_owning_file(
+    children: List[Dict[str, Any]],
+    *,
+    epic_title: str,
+    outline: str,
+) -> List[Dict[str, Any]]:
+    by_path: Dict[str, Dict[str, Any]] = {}
+    for child in children:
+        enriched = _plan_child_with_owning_file(child, epic_title=epic_title, outline=outline)
+        path = str(enriched.get("owningFile") or "").strip()
+        if path and path in by_path:
+            keeper = by_path[path]
+            keeper["acceptanceCriteria"] = _union_ac_strings(
+                keeper.get("acceptanceCriteria") or [],
+                enriched.get("acceptanceCriteria") or [],
+            )
+            extra_desc = str(enriched.get("description") or "").strip()
+            if extra_desc and extra_desc not in str(keeper.get("description") or ""):
+                keeper["description"] = (
+                    f"{keeper.get('description', '').strip()}\n\nAlso: {extra_desc}"
+                ).strip()
+            continue
+        if path:
+            by_path[path] = enriched
+        else:
+            by_path[f"__no_path_{len(by_path)}"] = enriched
+    return list(by_path.values())
 
 
 def _find_matching_feature(title: str, description: str) -> Optional[Dict[str, Any]]:
@@ -708,6 +783,13 @@ def build_epics_json_from_plan_outline(outline: str) -> str:
                 ac_pair = ac_hints[idx * 2 : idx * 2 + 2]
                 if len(ac_pair) < 2:
                     ac_pair = (ac_pair + [f"{hint} behaves correctly on happy path"])[:2]
+                ac_pair = _union_ac_strings(
+                    ac_pair,
+                    [
+                        "Invalid input shows clear feedback",
+                        "Empty state is usable",
+                    ],
+                )
                 children.append(
                     {
                         "title": hint,
@@ -722,30 +804,34 @@ def build_epics_json_from_plan_outline(outline: str) -> str:
                     }
                 )
         if not children:
+            from backend.services.owning_file import derive_owning_file_for_plan_child
+
+            owning_path, is_new = derive_owning_file_for_plan_child(title, title, outline=outline)
             children = [
                 {
-                    "title": f"Implement {title} — core flow",
-                    "description": f"Deliver the primary user-facing capability for {title}.",
+                    "title": f"Implement {title}",
+                    "description": (
+                        f"Deliver {title} in a single owning file, including happy path, "
+                        "validation, empty states, and errors."
+                    ),
                     "acceptanceCriteria": [
                         f"User can access {title} end-to-end",
                         "Happy path covered by tests or manual check",
-                    ],
-                    "workType": "implementation",
-                    "requiresDev": True,
-                    "requiresQa": True,
-                },
-                {
-                    "title": f"Implement {title} — edge cases and polish",
-                    "description": f"Handle validation, empty states, and errors for {title}.",
-                    "acceptanceCriteria": [
                         "Invalid input shows clear feedback",
                         "Empty state is usable",
                     ],
+                    "owningFile": owning_path,
+                    "newFile": is_new,
                     "workType": "implementation",
                     "requiresDev": True,
                     "requiresQa": True,
                 },
             ]
+        children = _collapse_plan_children_by_owning_file(
+            children,
+            epic_title=title,
+            outline=outline,
+        )
         epics.append({"title": title, "description": description, "children": children})
     return json.dumps({"epics": epics})
 

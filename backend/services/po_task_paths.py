@@ -146,11 +146,19 @@ def build_edit_target_system_block(task: Optional[Dict[str, Any]]) -> str:
     primary = target or (paths[0] if paths else "")
     if not primary:
         return ""
+    owning = str(task.get("owningFile") or "").strip()
+    ownership_line = ""
+    if owning:
+        ownership_line = (
+            f"This card owns exactly `{owning}` (and listed writePaths). "
+            "Shared types must be imported from their owning module — do not redeclare them here.\n"
+        )
     extra = ""
     if len(paths) > 1:
         extra = f" Secondary paths: {', '.join(f'`{p}`' for p in paths[1:4])}."
     return (
         f"=== EDIT TARGET ===\n"
+        f"{ownership_line}"
         f"Primary file: `{primary}`.{extra}\n"
         "First tool call must be read_file on the primary file (or apply_patch only after "
         "read_file on that path this step). Do not edit pubspec.yaml or README unless they "

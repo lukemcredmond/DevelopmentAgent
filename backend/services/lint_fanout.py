@@ -292,7 +292,7 @@ def maybe_fanout_lint_diagnostics(
     max_keep = max(0, int(ws.get("maxInCardLintFixes", 5)))
     max_cards = max(0, int(ws.get("maxLintFanoutCards", 8)))
     if get_execution_profile(ws) == "implementer":
-        max_cards = 0
+        max_cards = max(0, int(ws.get("implementerMaxLintFanoutCards", 4)))
 
     try:
         retire_junk_lint_cards()

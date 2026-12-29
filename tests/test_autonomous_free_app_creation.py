@@ -44,20 +44,58 @@ def test_classify_toolchain_error_on_permission_denied():
     assert outcome == "toolchain_error"
 
 
-def test_essentialai_rnj_rejected_for_developer():
+def test_essentialai_rnj_without_benchmark_not_capable():
     assert is_developer_tool_capable("essentialai/rnj-1:latest") is False
     assert is_developer_tool_capable("qwen2.5-coder:7b") is True
 
 
-def test_single_model_name_never_returns_non_coder():
+def test_essentialai_rnj_capable_when_benchmark_passes():
+    from unittest.mock import patch
+
+    from backend.services.dev_model_benchmark_guard import is_benchmark_dev_tool_capable
+
+    rows = [
+        {
+            "model": "essentialai/rnj-1:latest",
+            "status": "done",
+            "loadOk": True,
+            "toolScore": 93,
+            "nativeToolCallRate": 0.53,
+        },
+    ]
+    with patch(
+        "backend.services.model_benchmark_runner.get_benchmark_snapshot",
+        return_value={"results": rows, "bestModel": "essentialai/rnj-1:latest"},
+    ):
+        assert is_benchmark_dev_tool_capable("essentialai/rnj-1:latest") is True
+        assert is_developer_tool_capable("essentialai/rnj-1:latest") is True
+
+
+def test_single_model_name_keeps_rnj_when_benchmark_capable():
+    from unittest.mock import patch
+
     from backend import state
     from backend.services import workflow_settings as ws_mod
 
+    rows = [
+        {
+            "model": "essentialai/rnj-1:latest",
+            "status": "done",
+            "loadOk": True,
+            "toolScore": 93,
+            "nativeToolCallRate": 0.53,
+        },
+    ]
     initialize()
     ws_mod.save_workflow_settings({"singleModelMode": "auto"})
     state.PRIMARY_MODELS = {"dev": "essentialai/rnj-1:latest"}
-    chosen = single_model_name(ws_mod.get_workflow_settings())
-    assert is_developer_tool_capable(chosen)
+    with patch(
+        "backend.services.model_benchmark_runner.get_benchmark_snapshot",
+        return_value={"results": rows, "bestModel": "essentialai/rnj-1:latest"},
+    ):
+        chosen = single_model_name(ws_mod.get_workflow_settings())
+        assert chosen == "essentialai/rnj-1:latest"
+        assert is_developer_tool_capable(chosen)
 
 
 def test_packed_num_ctx_floor_includes_predict():

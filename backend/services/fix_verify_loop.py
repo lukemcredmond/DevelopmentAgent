@@ -89,7 +89,6 @@ def _run_lint_once(task_id: str, task: Dict[str, Any], lint_cmd: str) -> Any:
     from backend import state as _state
 
     toolchain = lint_run_is_toolchain(cmd_result)
-    clean = lint_run_is_clean(cmd_result)
     _state.LAST_LINT_OUTCOME = str(cmd_result.outcome or "")
     if toolchain:
         snippet = (cmd_result.combined_output or cmd_result.summary or lint_cmd)[:400]
@@ -99,28 +98,36 @@ def _run_lint_once(task_id: str, task: Dict[str, Any], lint_cmd: str) -> Any:
             f"Lint toolchain failure (not source code): {snippet}",
         )
         log_event("lint_toolchain_error", f"{lint_cmd} {snippet[:200]}")
+        clean = False
+        board_task = find_task_by_id(task_id)
+        target = board_task or task
+        if isinstance(target, dict):
+            target["fixVerifyLintClean"] = False
     else:
+        from backend.services.card_lint_scope import apply_scoped_lint_to_task
+
+        board_task = find_task_by_id(task_id)
+        target = board_task or task
+        owned_diags, scoped_clean, project_dirty = apply_scoped_lint_to_task(
+            target if isinstance(target, dict) else task,
+            cmd_result,
+        )
+        clean = scoped_clean
+        if project_dirty and scoped_clean:
+            fc = int(target.get("projectLintFindingsCount") or 0)
+            ff = int(target.get("projectLintFilesCount") or 0)
+            log_event(
+                "lint_scoped_clean",
+                f"project_lint_debt={fc} findings in {ff} files; card scoped clean",
+            )
+            add_system_log(
+                "Developer",
+                "info",
+                f"Card lint scoped clean — {fc} project finding(s) in {ff} file(s) not owned by this card",
+            )
         _state.FIX_VERIFY_LINT_CLEAN = clean
-    board_task = find_task_by_id(task_id)
-    target = board_task or task
-    if target is not None and not toolchain:
-        target["fixVerifyLintClean"] = clean
-        if cmd_result.diagnostics:
-            target["lastCommandDiagnostics"] = cmd_result.diagnostics[:50]
-        elif not clean:
-            target["lastCommandDiagnostics"] = [
-                {
-                    "severity": "error",
-                    "message": (cmd_result.combined_output or cmd_result.summary or lint_cmd)[
-                        :500
-                    ],
-                    "file": "",
-                    "line": 0,
-                    "column": 0,
-                }
-            ]
-        else:
-            target["lastCommandDiagnostics"] = []
+        if isinstance(target, dict):
+            target["fixVerifyLintClean"] = clean
     try:
         from backend.services.card_ledger import write_oracle
         from backend.services.step_diagnostics import log_tool
@@ -129,7 +136,12 @@ def _run_lint_once(task_id: str, task: Dict[str, Any], lint_cmd: str) -> Any:
             detail = cmd_result.summary or cmd_result.outcome or lint_cmd
             if not detail or detail == lint_cmd:
                 detail = (cmd_result.combined_output or detail or lint_cmd)[:500]
-            if cmd_result.diagnostics:
+            owned_n = len((target or {}).get("lastCommandDiagnostics") or []) if isinstance(target, dict) else 0
+            if owned_n:
+                detail = f"{owned_n} in-card lint finding(s): {detail}"
+            elif clean and finding_count:
+                detail = f"scoped clean; {finding_count} project finding(s): {detail}"
+            elif cmd_result.diagnostics:
                 detail = f"{finding_count} lint finding(s): {detail}"
             write_oracle(task_id, passed=bool(clean), detail=str(detail)[:500])
         log_tool(
@@ -253,9 +265,10 @@ def run_fix_verify_loop(
 
             # Hybrid: fan out leftovers when over threshold; re-prompt only the in-card budget.
             fanout_task = board_task or task
+            project_diags = fanout_task.get("projectLintDiagnostics") or cmd_result.diagnostics
             fanout = maybe_fanout_lint_diagnostics(
                 fanout_task,
-                cmd_result.diagnostics,
+                project_diags,
             )
             kept = fanout.get("kept") or []
 

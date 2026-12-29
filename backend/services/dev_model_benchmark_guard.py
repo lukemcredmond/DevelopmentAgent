@@ -58,6 +58,36 @@ def _thresholds() -> Dict[str, Any]:
     }
 
 
+def _capability_thresholds() -> Dict[str, Any]:
+    ws = get_workflow_settings()
+    return {
+        "min_tools": int(ws.get("devBenchmarkMinToolsCapable") or 70),
+        "min_native": float(ws.get("devBenchmarkMinNativeCapable") or 0.35),
+    }
+
+
+def is_benchmark_dev_tool_capable(model: str, url: Optional[str] = None) -> bool:
+    """True when a done benchmark row shows sufficient Tools + native tool-call rate."""
+    row = lookup_benchmark_row(model, url)
+    if not row:
+        return False
+    if row.get("loadOk") is False:
+        return False
+    t = _capability_thresholds()
+    tool_score = int(row.get("toolScore") or 0)
+    if tool_score < t["min_tools"]:
+        return False
+    native = row.get("nativeToolCallRate")
+    if native is None:
+        return False
+    try:
+        if float(native) < t["min_native"]:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def assess_dev_model(model: str, url: Optional[str] = None) -> DevModelAssessment:
     """Warn/block when benchmark data suggests a poor Developer primary model."""
     from backend.services.model_benchmark_runner import get_benchmark_snapshot, pick_best_model

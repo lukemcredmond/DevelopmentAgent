@@ -41,6 +41,7 @@ def build_context_sources_snapshot(
         "localSlmProfile": local_slm,
         "semanticUsed": bool(semantic_paths),
         "semanticChunkCount": len(semantic_paths),
+        "semanticPaths": list(semantic_paths or [])[:20],
         "filePreloadCount": len(file_paths),
         "graphUsed": graph_used,
         "contextPacker": (pack_mode or "off").strip().lower(),

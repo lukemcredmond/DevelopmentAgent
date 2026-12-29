@@ -83,8 +83,10 @@ def test_sprint_context_drops_low_dense_score(monkeypatch):
             "denseScore": 0.95,
         },
     ]
-    with patch("backend.storage.code_index.CodeIndexEngine", return_value=engine):
-        block, paths = build_semantic_sprint_context(
+    with patch("backend.storage.code_index.CodeIndexEngine", return_value=engine), patch(
+        "backend.storage.code_index.filter_semantic_index_hits", side_effect=lambda h: h
+    ):
+        block, paths, details = build_semantic_sprint_context(
             {"title": "T", "description": "d"}, max_chars=4000
         )
     assert "strong.py" in block

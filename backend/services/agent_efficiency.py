@@ -194,13 +194,67 @@ def single_model_name(ws: Optional[Dict[str, Any]] = None, *, fallback: str = ""
     return primary
 
 
+def plan_outline_model_name(ws: Optional[Dict[str, Any]] = None) -> str:
+    """Resolved model name for markdown-only plan outline (no hardcoded fallback)."""
+    name, _reason = plan_outline_model(ws)
+    return name
+
+
+def plan_outline_model(
+    ws: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str]:
+    """Return (model_name, route_reason) for PO plan outline markdown steps.
+
+    Priority: planOutlineModel → PRIMARY_MODELS po → discordModelPresetFast.
+    """
+    from backend import state
+
+    if ws is None:
+        from backend.services.workflow_settings import get_workflow_settings
+
+        ws = get_workflow_settings()
+    explicit = str(ws.get("planOutlineModel") or "").strip()
+    if explicit:
+        return explicit, "planOutlineModel"
+    po = str((getattr(state, "PRIMARY_MODELS", None) or {}).get("po") or "").strip()
+    if po:
+        return po, "plan_outline_po_primary"
+    fast = str(ws.get("discordModelPresetFast") or "").strip()
+    if fast:
+        return fast, "discordModelPresetFast"
+    return "", "plan_outline_unconfigured"
+
+
+_QWEN_FAST_CODER_LITERAL = "qwen2.5-coder:7b"
+
+
+def _literal_fast_coder_fallback(ws: Optional[Dict[str, Any]] = None) -> str:
+    """When workflow fast presets are empty: benchmark best → Dev primary → qwen literal."""
+    from backend.services.model_benchmark_runner import get_benchmark_snapshot, pick_best_model
+
+    snap = get_benchmark_snapshot()
+    results = snap.get("results") if isinstance(snap.get("results"), list) else []
+    best = str(snap.get("bestModel") or pick_best_model(results) or "").strip()
+    if best and is_developer_tool_capable(best):
+        return best
+    try:
+        from backend import state
+
+        dev = str((getattr(state, "PRIMARY_MODELS", None) or {}).get("dev") or "").strip()
+    except Exception:
+        dev = ""
+    if dev and is_developer_tool_capable(dev):
+        return dev
+    return _QWEN_FAST_CODER_LITERAL
+
+
 def _fast_coder_preset(ws: Optional[Dict[str, Any]] = None) -> str:
     if ws is None:
         from backend.services.workflow_settings import get_workflow_settings
 
         ws = get_workflow_settings()
     explore = str(ws.get("devExploreModel") or "").strip()
-    fast = str(ws.get("discordModelPresetFast") or "").strip() or "qwen2.5-coder:7b"
+    fast = str(ws.get("discordModelPresetFast") or "").strip() or _literal_fast_coder_fallback(ws)
     if explore and _is_coder_model(explore) and not _is_heavy_general_model(explore):
         return explore
     return fast
@@ -295,7 +349,7 @@ def resolve_step_model(
             return fast, f"{rk}_heavy_primary_fast"
         return primary, "role_primary"
 
-    fast = str(ws.get("discordModelPresetFast") or "").strip() or "qwen2.5-coder:7b"
+    fast = str(ws.get("discordModelPresetFast") or "").strip() or _literal_fast_coder_fallback(ws)
     quality = str(ws.get("discordModelPresetQuality") or "").strip() or "qwen2.5-coder:14b"
 
     explore = str(ws.get("devExploreModel") or "").strip()
@@ -306,7 +360,8 @@ def resolve_step_model(
             # Only use backup for explore when it looks like a small/mid coder.
             explore = str(backup_model).strip() or explore
     if not explore:
-        explore = "qwen2.5-coder:7b"
+        explore = _literal_fast_coder_fallback(ws)
+    explore = developer_tool_capable_or_preset(explore, ws)
     # Never burn a heavy general-chat primary on Explore when a fast coder exists.
     if _is_heavy_general_model(explore) and fast:
         explore = fast
@@ -347,18 +402,15 @@ def _is_coder_model(model: str) -> bool:
 
 
 def is_developer_tool_capable(model: str) -> bool:
-    """Fail-closed: only known tool-friendly coders are allowed for Developer."""
+    """Coder name heuristics, else persisted benchmark Tools + native rate."""
     name = (model or "").strip()
     if not name:
         return False
     if _is_coder_model(name):
         return True
-    lower = name.lower()
-    if "essentialai" in lower or "rnj" in lower:
-        return False
-    if _is_heavy_general_model(name):
-        return False
-    return False
+    from backend.services.dev_model_benchmark_guard import is_benchmark_dev_tool_capable
+
+    return is_benchmark_dev_tool_capable(name)
 
 
 def developer_tool_capable_or_preset(model: str, ws: Optional[Dict[str, Any]] = None) -> str:

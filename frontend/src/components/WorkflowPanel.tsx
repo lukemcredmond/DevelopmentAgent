@@ -1531,13 +1531,37 @@ export default function WorkflowPanel({
         </label>
         {settings.enableCloudDevProvider ? (
           <div className="pl-5 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 text-[10px]">
+              <button
+                type="button"
+                className="px-2 py-0.5 rounded border border-cat-surface1 bg-cat-mantle text-cat-text hover:bg-cat-surface0"
+                onClick={() =>
+                  onSettingsChange({
+                    enableCloudDevProvider: true,
+                    cloudDevBaseUrl: 'https://openrouter.ai/api/v1',
+                    cloudDevModel: settings.cloudDevModel || 'openai/gpt-4o-mini',
+                    cloudDevUseFor: settings.cloudDevUseFor || 'stuck_only',
+                  })
+                }
+              >
+                Use OpenRouter preset
+              </button>
+              <a
+                href="https://openrouter.ai/models"
+                target="_blank"
+                rel="noreferrer"
+                className="text-cat-blue underline"
+              >
+                Model catalog
+              </a>
+            </div>
             <label className="flex items-center gap-2 text-[11px] text-cat-subtext">
               <span className="shrink-0 w-20">Base URL</span>
               <input
                 className="flex-1 bg-cat-mantle border border-cat-surface0 rounded px-1 py-0.5"
                 value={settings.cloudDevBaseUrl || ''}
                 onChange={(e) => onSettingsChange({ cloudDevBaseUrl: e.target.value })}
-                placeholder="https://api.openai.com/v1"
+                placeholder="https://openrouter.ai/api/v1"
               />
             </label>
             <label className="flex items-center gap-2 text-[11px] text-cat-subtext">
@@ -1546,7 +1570,7 @@ export default function WorkflowPanel({
                 className="flex-1 bg-cat-mantle border border-cat-surface0 rounded px-1 py-0.5"
                 value={settings.cloudDevModel || ''}
                 onChange={(e) => onSettingsChange({ cloudDevModel: e.target.value })}
-                placeholder="gpt-4o"
+                placeholder="openai/gpt-4o-mini"
               />
             </label>
             <label className="flex items-center gap-2 text-[11px] text-cat-subtext">
@@ -1660,7 +1684,42 @@ export default function WorkflowPanel({
             <span className="font-mono">ollama list</span>.
           </p>
           <label className="block text-[10px] text-cat-subtext">
-            Embed provider
+            Embed preset
+            <select
+              value={settings.embedProviderPreset ?? 'ollama'}
+              onChange={(e) => {
+                const preset = e.target.value
+                if (preset === 'huggingface') {
+                  onSettingsChange({
+                    embedProviderPreset: preset,
+                    embedProvider: 'huggingface',
+                    embedBaseUrl: 'https://router.huggingface.co/v1',
+                    embedModel: settings.embedModel || 'sentence-transformers/all-MiniLM-L6-v2',
+                  })
+                } else if (preset === 'openai_compat') {
+                  onSettingsChange({
+                    embedProviderPreset: preset,
+                    embedProvider: 'openai_compat',
+                    embedBaseUrl: 'http://localhost:1234/v1',
+                  })
+                } else {
+                  onSettingsChange({
+                    embedProviderPreset: 'ollama',
+                    embedProvider: 'ollama',
+                    embedBaseUrl: 'http://localhost:11434',
+                    embedModel: settings.embedModel || 'nomic-embed-text',
+                  })
+                }
+              }}
+              className="mt-0.5 w-full bg-cat-base border border-cat-surface1 rounded px-2 py-1 text-[10px] text-white"
+            >
+              <option value="ollama">Ollama (recommended)</option>
+              <option value="huggingface">Hugging Face router (cloud embeddings)</option>
+              <option value="openai_compat">OpenAI-compatible /v1/embeddings</option>
+            </select>
+          </label>
+          <label className="block text-[10px] text-cat-subtext">
+            Embed provider mode
             <select
               value={settings.embedProvider ?? 'ollama'}
               onChange={(e) => onSettingsChange({ embedProvider: e.target.value })}
@@ -1669,6 +1728,7 @@ export default function WorkflowPanel({
               <option value="ollama">Ollama (recommended)</option>
               <option value="inherit">Same as chat provider</option>
               <option value="openai_compat">OpenAI-compatible /v1/embeddings</option>
+              <option value="huggingface">Hugging Face (alias)</option>
             </select>
           </label>
           <p className="text-[10px] text-cat-overlay leading-relaxed">
@@ -2024,6 +2084,15 @@ export default function WorkflowPanel({
           onChange={(e) => onSettingsChange({ enableStepLessonMemory: e.target.checked })}
         />
         Save end-of-step lesson to memory
+      </label>
+      <label className="flex items-center gap-2 text-[11px] text-cat-subtext cursor-pointer pl-8">
+        <input
+          type="checkbox"
+          checked={settings.stepLessonMemoryOnSuccess === true}
+          onChange={(e) => onSettingsChange({ stepLessonMemoryOnSuccess: e.target.checked })}
+          disabled={settings.enableStepLessonMemory === false}
+        />
+        Also save lessons on successful steps (metadata only; default off)
       </label>
       <label className="flex items-center gap-2 text-[11px] text-cat-subtext cursor-pointer pl-5">
         <input

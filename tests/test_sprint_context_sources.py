@@ -18,6 +18,7 @@ def test_build_context_sources_snapshot_fields():
     assert snap["localSlmProfile"] is True
     assert snap["semanticUsed"] is True
     assert snap["semanticChunkCount"] == 2
+    assert snap["semanticPaths"] == ["a.py", "b.py"]
     assert snap["contextPacker"] == "repomix"
     assert snap["contextPackerChars"] == 9000
     assert snap["graphUsed"] is True

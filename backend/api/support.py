@@ -37,6 +37,20 @@ def console_log_tail(limit: int = 50):
     return {"lines": lines, "text": "\n".join(lines)}
 
 
+@router.get("/api/diagnostics/search")
+def search_step_diagnostics(q: str = "", limit: int = 20, sinceHours: float = 72):
+    from backend.services.diagnostics_search import search_diagnostics
+
+    return {
+        "query": q,
+        "results": search_diagnostics(
+            query=q,
+            limit=max(1, min(int(limit or 20), 100)),
+            since_hours=max(1.0, min(float(sinceHours or 72), 720.0)),
+        ),
+    }
+
+
 @router.get("/api/diagnostics/sprint-rollup")
 def get_sprint_diagnostics_rollup(limit: int = 50, sinceHours: float = 72):
     with state.STATE_LOCK:

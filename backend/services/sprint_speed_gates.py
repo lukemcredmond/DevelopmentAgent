@@ -197,6 +197,13 @@ def record_consecutive_bad_exit(
     )
     _record_empty_generation_backoff(task, reason, progress_made=progress_made)
     if reason in CIRCUIT_BREAKER_EXITS:
+        try:
+            from backend.services.card_lint_scope import foreign_lint_only_stall
+
+            if foreign_lint_only_stall(task):
+                return int(task.get("consecutiveBadExits") or 0)
+        except Exception:
+            pass
         prev = str(task.get("lastCircuitExitReason") or "")
         if prev == reason or prev in CIRCUIT_BREAKER_EXITS:
             count = int(task.get("consecutiveBadExits") or 0) + 1

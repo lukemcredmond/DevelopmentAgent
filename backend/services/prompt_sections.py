@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+# Stable-vs-dynamic split for KV-cache friendly prompts (claw SYSTEM_PROMPT_DYNAMIC_BOUNDARY).
+PROMPT_DYNAMIC_BOUNDARY = "__PROMPT_DYNAMIC_BOUNDARY__"
 
 from backend import state
 from backend.agents.task_context import (
@@ -628,3 +631,30 @@ def _section_workspace_files(limits: _PromptLimits) -> str:
     else:
         file_list = ", ".join(paths) or "(empty workspace)"
     return f"Workspace files: {file_list}\n"
+
+
+def split_prompt_static_dynamic(prompt: str) -> Tuple[str, str]:
+    text = str(prompt or "")
+    if PROMPT_DYNAMIC_BOUNDARY not in text:
+        return text, ""
+    static, dynamic = text.split(PROMPT_DYNAMIC_BOUNDARY, 1)
+    return static.strip(), dynamic.strip()
+
+
+def estimate_prompt_part_chars(prompt: str) -> Dict[str, int]:
+    static, dynamic = split_prompt_static_dynamic(prompt)
+    return {
+        "promptCharsStatic": len(static),
+        "promptCharsDynamic": len(dynamic),
+        "promptCharsTotal": len(static) + len(dynamic),
+    }
+
+
+def join_static_and_dynamic(static: str, dynamic: str) -> str:
+    static = str(static or "").strip()
+    dynamic = str(dynamic or "").strip()
+    if not dynamic:
+        return static
+    if not static:
+        return dynamic
+    return f"{static}\n{PROMPT_DYNAMIC_BOUNDARY}\n{dynamic}"

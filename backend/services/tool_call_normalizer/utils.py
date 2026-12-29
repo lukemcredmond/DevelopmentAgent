@@ -168,4 +168,10 @@ def looks_like_raw_tool_markup(content: str) -> bool:
         or "</tool_call>" in lower
         or "[tool_calls]" in lower
         or "<invoke" in lower
+        or "<tool_request>" in lower
+        or "</tool_request>" in lower
+        or (
+            "<arguments>" in lower
+            and ("<name>" in lower or "<command>" in lower)
+        )
     )

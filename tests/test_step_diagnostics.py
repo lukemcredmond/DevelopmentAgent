@@ -822,3 +822,59 @@ def test_infer_primary_bottleneck_text_only_generation():
     }
     assert infer_primary_bottleneck_from_payload(payload) == "text_only_generation"
 
+
+def test_infer_primary_bottleneck_slow_inference():
+    from backend.services.step_diagnostics import infer_primary_bottleneck_from_payload
+
+    payload = {
+        "exitReason": "completed_with_writes",
+        "durationMs": 200_000,
+        "ollamaMsTotal": 180_000,
+        "ollamaCalls": [
+            {"evalTokens": 1000, "evalMs": 50_000},
+            {"evalTokens": 800, "evalMs": 40_000},
+        ],
+        "performanceSummary": {"primaryBottleneck": "none"},
+    }
+    assert infer_primary_bottleneck_from_payload(payload) == "slow_inference"
+
+
+def test_log_ollama_call_eval_tok_per_sec(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALLHANDS_HOME", str(tmp_path))
+    initialize()
+    state.CURRENT_PROJECT_ID = "perf-proj"
+    trace = start_step_trace("T-PERF", "Perf", "Developer", "In Progress")
+    trace.inference_capacity = {"vramMb": 12288, "known": True, "source": "manual_override"}
+    trace.log_ollama_call(
+        1,
+        duration_ms=5000,
+        tool_calls=["apply_patch"],
+        eval_tokens=500,
+        eval_ms=20_000,
+        prompt_tokens=4000,
+    )
+    call = trace.ollama_calls[0]
+    assert call["evalTokPerSec"] == 25.0
+    summary = finalize_active_step_trace(lane_after="In Progress")
+    assert summary is not None
+    data = json.loads(trace.file_path.read_text(encoding="utf-8"))
+    assert data["inferenceCapacity"]["vramMb"] == 12288
+    assert data["performanceSummary"]["medianEvalTokPerSec"] == 25.0
+    assert data["performanceSummary"]["primaryBottleneck"] == "slow_inference"
+
+
+def test_preflight_warns_vram_auto_without_capacity(monkeypatch):
+    from backend.services.preflight import run_preflight
+    from backend.services.workflow_settings import reset_workflow_settings, save_workflow_settings
+
+    initialize()
+    reset_workflow_settings()
+    save_workflow_settings({"ollamaNumCtxAuto": True, "llmHostVramMb": 0, "llmBaseUrl": "http://192.168.1.99:11434"})
+    monkeypatch.setattr(
+        "backend.services.llm_capacity.endpoint_is_local",
+        lambda _url: False,
+    )
+    result = run_preflight()
+    names = {c["name"] for c in result.get("checks") or []}
+    assert "vram_auto_blind" in names
+

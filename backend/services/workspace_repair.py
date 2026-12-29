@@ -10,6 +10,7 @@ from backend.services.board_service import append_backlog_tasks, move_board_stag
 from backend.services.card_ledger import write_oracle
 from backend.services.command_result import run_workspace_command
 from backend.services.logs import add_system_log
+from backend.services.card_lint_scope import task_owns_path
 from backend.services.lint_fanout import (
     _build_file_card,
     filter_workspace_diagnostics,
@@ -54,28 +55,6 @@ def _existing_lint_titles() -> Set[str]:
             if title.startswith("Lint: "):
                 titles.add(title)
     return titles
-
-
-def _task_owns_path(task: Dict[str, Any], path: str) -> bool:
-    if not path:
-        return False
-    norm = path.replace("\\", "/")
-    for f in task.get("files") or []:
-        if norm in str(f).replace("\\", "/"):
-            return True
-    lint_src = str(task.get("lintSourceFile") or "").strip()
-    if lint_src and (norm.endswith(lint_src) or lint_src in norm):
-        return True
-    title = str(task.get("title") or "")
-    if path in title or norm.split("/")[-1] in title:
-        return True
-    for entry in reversed(task.get("transcript") or []):
-        if not isinstance(entry, dict):
-            continue
-        blob = str(entry.get("content") or entry.get("summary") or "")
-        if norm in blob.replace("\\", "/"):
-            return True
-    return False
 
 
 def run_workspace_repair() -> Dict[str, Any]:
@@ -131,7 +110,7 @@ def run_workspace_repair() -> Dict[str, Any]:
         for task in list((state.SHARED_BOARD or {}).get(lane) or []):
             if not isinstance(task, dict):
                 continue
-            if not any(_task_owns_path(task, p) for p in failing_paths):
+            if not any(task_owns_path(task, p) for p in failing_paths):
                 continue
             tid = str(task.get("id") or "")
             if not tid:
@@ -139,7 +118,7 @@ def run_workspace_repair() -> Dict[str, Any]:
             _strip_latch(task)
             task["forcePatchNextDevStep"] = True
             task["lastCommandDiagnostics"] = [
-                d for p in failing_paths for d in by_file.get(p, []) if _task_owns_path(task, p)
+                d for p in failing_paths for d in by_file.get(p, []) if task_owns_path(task, p)
             ][: int(ws.get("maxInCardLintFixes", 5))]
             move_board_stage(tid, "In Progress")
             reopened.append(tid)

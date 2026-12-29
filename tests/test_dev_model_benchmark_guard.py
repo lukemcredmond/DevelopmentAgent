@@ -4,7 +4,11 @@ from unittest.mock import patch
 
 from backend import state
 from backend.bootstrap import initialize
-from backend.services.dev_model_benchmark_guard import assess_dev_model, lookup_benchmark_row
+from backend.services.dev_model_benchmark_guard import (
+    assess_dev_model,
+    is_benchmark_dev_tool_capable,
+    lookup_benchmark_row,
+)
 
 
 def _snap(rows, best: str):
@@ -92,3 +96,38 @@ def test_assess_no_row_ok():
     ):
         a = assess_dev_model("unknown:tag")
     assert a.level == "ok"
+
+
+def test_is_benchmark_dev_tool_capable_thresholds():
+    initialize()
+    rows = [
+        {
+            "model": "essentialai/rnj-1:latest",
+            "status": "done",
+            "loadOk": True,
+            "toolScore": 93,
+            "nativeToolCallRate": 0.53,
+        },
+        {
+            "model": "weak-tools",
+            "status": "done",
+            "loadOk": True,
+            "toolScore": 10,
+            "nativeToolCallRate": 0.9,
+        },
+        {
+            "model": "load-fail",
+            "status": "done",
+            "loadOk": False,
+            "toolScore": 93,
+            "nativeToolCallRate": 0.9,
+        },
+    ]
+    with patch(
+        "backend.services.model_benchmark_runner.get_benchmark_snapshot",
+        return_value=_snap(rows, "essentialai/rnj-1:latest"),
+    ):
+        assert is_benchmark_dev_tool_capable("essentialai/rnj-1:latest") is True
+        assert is_benchmark_dev_tool_capable("weak-tools") is False
+        assert is_benchmark_dev_tool_capable("load-fail") is False
+        assert is_benchmark_dev_tool_capable("no-row") is False

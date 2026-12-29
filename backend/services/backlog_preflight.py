@@ -61,3 +61,9 @@ def log_backlog_preflight_warnings() -> None:
     pre = build_backlog_preflight()
     for msg in pre.get("warnings") or []:
         add_system_log("System", "warning", f"Backlog preflight: {msg}")
+    try:
+        from backend.services.board_duplicate_audit import run_auto_duplicate_merge
+
+        run_auto_duplicate_merge()
+    except Exception as exc:
+        add_system_log("System", "warning", f"Backlog preflight duplicate merge skipped: {exc}")

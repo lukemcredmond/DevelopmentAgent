@@ -62,7 +62,7 @@ def _check_llm_endpoint(ws: Dict[str, Any]) -> tuple[Check, List[str]]:
                 STATUS_FAIL,
                 f"{health.url} unreachable: {health.error}",
                 "Start Ollama (`ollama serve`) or LM Studio on that host, and confirm "
-                "the port is open to this machine.",
+                "the port is open to this machine. See docs/ops/plan_outline_ollama_runbook.md.",
             ),
             [],
         )
@@ -123,6 +123,57 @@ def _check_embed_model(ws: Dict[str, Any], available: List[str]) -> Check:
     )
 
 
+def _check_llm_chat_smoke(ws: Dict[str, Any], available: List[str]) -> Check:
+    if not ws.get("llmChatSmokeTest"):
+        return Check("llm_chat_smoke", STATUS_OK, "Disabled (set llmChatSmokeTest to probe chat)")
+    from backend.services.agent_efficiency import plan_outline_model_name
+
+    model = plan_outline_model_name(ws)
+    if not model:
+        return Check(
+            "llm_chat_smoke",
+            STATUS_WARN,
+            "Chat smoke skipped — plan outline model not configured",
+            "Set PO primary, planOutlineModel, or discordModelPresetFast (not dev qwen default)",
+        )
+    if not _model_present(model, available):
+        return Check(
+            "llm_chat_smoke",
+            STATUS_FAIL,
+            f"Smoke test skipped — model '{model}' not listed on server",
+            f"ollama pull {model}",
+        )
+    try:
+        from backend.services.llm_provider import get_chat_provider
+
+        provider = get_chat_provider()
+        result = provider.chat(
+            model,
+            [{"role": "user", "content": "Reply with exactly: OK"}],
+            tools=None,
+            stream=False,
+            options={"num_predict": 8, "num_ctx": 2048},
+        )
+        content = ""
+        if result is not None and getattr(result, "message", None):
+            content = str(getattr(result.message, "content", None) or "")
+        if not content.strip():
+            return Check(
+                "llm_chat_smoke",
+                STATUS_FAIL,
+                "Chat smoke test returned empty content",
+                "Verify model loads: ollama run " + model,
+            )
+        return Check("llm_chat_smoke", STATUS_OK, f"Chat OK ({model})")
+    except Exception as exc:
+        return Check(
+            "llm_chat_smoke",
+            STATUS_FAIL,
+            f"Chat smoke test failed: {type(exc).__name__}: {exc}",
+            "See docs/ops/plan_outline_ollama_runbook.md",
+        )
+
+
 def _check_vector_store(ws: Dict[str, Any]) -> Check:
     if not ws.get("enableSemanticSearch", True):
         return Check("qdrant", STATUS_OK, "Semantic search disabled")
@@ -170,6 +221,23 @@ def _check_capacity(ws: Dict[str, Any]) -> Check:
         STATUS_WARN,
         "Local GPU could not be probed (nvidia-smi missing?)",
         "Set llmHostVramMb manually to enable context fitting.",
+    )
+
+
+def _check_vram_auto_without_capacity(ws: Dict[str, Any]) -> Optional[Check]:
+    if not ws.get("ollamaNumCtxAuto"):
+        return None
+    from backend.services.llm_capacity import resolve_inference_capacity
+
+    capacity = resolve_inference_capacity(ws)
+    if capacity.known:
+        return None
+    host = capacity.host or "inference host"
+    return Check(
+        "vram_auto_blind",
+        STATUS_WARN,
+        f"ollamaNumCtxAuto is on but {host} VRAM is unknown — context will not be clamped to fit",
+        "Set llmHostVramMb to the GPU's total VRAM in MB on that machine.",
     )
 
 
@@ -304,11 +372,18 @@ def _check_toolchain(ws: Dict[str, Any]) -> Check:
         )
     if result.outcome == "toolchain_error":
         snippet = (result.summary or result.combined_output or cmd)[:240]
+        fix = "Fix SDK install, permissions, or pub get before sprint."
+        if "permission denied" in snippet.lower() or "engine.stamp" in snippet.lower():
+            fix = (
+                "Flutter SDK cache is not writable (Permission denied on engine.stamp). "
+                "Run: sudo chown -R $USER:$USER $(dirname $(which flutter))/cache "
+                "or use a Flutter install under your home directory."
+            )
         return Check(
             "toolchain",
             STATUS_FAIL,
             f"Lint toolchain error: {snippet}",
-            "Fix SDK install, permissions, or pub get before sprint.",
+            fix,
         )
     return Check("toolchain", STATUS_OK, f"Lint probe OK ({cmd})")
 
@@ -340,6 +415,7 @@ def run_preflight(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if endpoint_check.status == STATUS_OK:
         checks.extend(safely("role_models", lambda: _check_role_models(available)))
         checks.extend(safely("embed_model", lambda: _check_embed_model(ws, available)))
+        checks.extend(safely("llm_chat_smoke", lambda: _check_llm_chat_smoke(ws, available)))
     else:
         checks.append(
             Check(
@@ -351,6 +427,9 @@ def run_preflight(settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         )
 
     checks.extend(safely("inference_capacity", lambda: _check_capacity(ws)))
+    blind = _check_vram_auto_without_capacity(ws)
+    if blind is not None:
+        checks.append(blind)
     checks.extend(safely("num_ctx", lambda: _check_num_ctx_floor(ws)))
     checks.extend(safely("kv_cache", lambda: _check_kv_cache_hint(ws)))
     checks.extend(safely("qdrant", lambda: _check_vector_store(ws)))

@@ -282,10 +282,16 @@ class DevPhaseGraph:
             ws = get_workflow_settings()
         if not bool(ws.get("enableDevPhaseGraph", True)):
             return None
+        from backend.services.dev_autonomy import phase_caps_for_autonomy
+
+        caps = phase_caps_for_autonomy(ws)
+        explore_max = min(cls.explore_max_for_task(task, ws), int(caps.get("exploreMax") or 3))
+        patch_max = min(max(1, int(ws.get("devPatchMaxTools") or 4)), int(caps.get("patchMax") or 4))
+        verify_max = min(max(1, int(ws.get("devVerifyMaxTools") or 2)), int(caps.get("verifyMax") or 2))
         return cls(
-            explore_max=cls.explore_max_for_task(task, ws),
-            patch_max=max(1, int(ws.get("devPatchMaxTools") or 4)),
-            verify_max=max(1, int(ws.get("devVerifyMaxTools") or 2)),
+            explore_max=explore_max,
+            patch_max=patch_max,
+            verify_max=verify_max,
         )
 
     @classmethod

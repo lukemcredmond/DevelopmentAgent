@@ -171,6 +171,31 @@ def test_resolve_step_model_routes_qwen3_primary_to_coder_patch():
     assert pr == "phase_patch"
 
 
+def test_literal_fast_coder_fallback_uses_benchmark_best():
+    from unittest.mock import patch
+
+    from backend.services.agent_efficiency import _literal_fast_coder_fallback
+
+    rows = [
+        {
+            "model": "essentialai/rnj-1:latest",
+            "status": "done",
+            "loadOk": True,
+            "toolScore": 93,
+            "nativeToolCallRate": 0.53,
+        },
+    ]
+    ws = {
+        "devExploreModel": "",
+        "discordModelPresetFast": "",
+    }
+    with patch(
+        "backend.services.model_benchmark_runner.get_benchmark_snapshot",
+        return_value={"results": rows, "bestModel": "essentialai/rnj-1:latest"},
+    ):
+        assert _literal_fast_coder_fallback(ws) == "essentialai/rnj-1:latest"
+
+
 def test_resolve_step_model_defers_patch_during_recovery():
     ws = {
         "singleModelMode": "off",

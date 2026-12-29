@@ -627,10 +627,31 @@ class ScrumAgent:
             return False
 
     def _outcome_for_failed_chat(self, err_type: str, err_detail: str) -> str:
-        """SIMULATION_FALLBACK only when the server is unreachable; else a real error."""
+        """SIMULATION_FALLBACK when unreachable or plan-outline chat cannot complete."""
         if not self._provider_reachable():
             return "SIMULATION_FALLBACK"
+        from backend.services.sprint_service import PLANNING_OUTLINE_TASK_ID
+
+        tid = str(state.ACTIVE_SPRINT_TASK_ID or "")
+        outline_step = self.role == "Product Owner" and (
+            tid == PLANNING_OUTLINE_TASK_ID or bool(getattr(self, "_plan_outline_no_tools", False))
+        )
+        if outline_step:
+            model_missing = False
+            try:
+                health = self._get_provider().health()
+                models = list(getattr(health, "models", None) or [])
+                if models and str(self.model or "").strip():
+                    from backend.services.plan_outline_preflight import model_present
+
+                    model_missing = not model_present(str(self.model), models)
+            except Exception:
+                pass
+            if model_missing or err_type in ("connection", "other", "timeout"):
+                return "SIMULATION_FALLBACK"
         detail = (err_detail or err_type or "unknown error").strip()[:400]
+        if detail in ("unavailable", "other") and err_type not in (None, "", "other"):
+            detail = err_type
         return f"LLM_CALL_FAILED: {detail}"
 
     def _get_client(self):
@@ -789,7 +810,23 @@ class ScrumAgent:
             for m in related_memories
             if isinstance(m, dict) and not _memory_is_noisy_for_prompt(m)
         ]
+        min_mem = float(
+            ws_mem.get("memoryMinScore") if ws_mem.get("memoryMinScore") is not None else 0.35
+        )
+        related_memories = [
+            m
+            for m in related_memories
+            if float(m.get("score") or 0) >= min_mem
+        ]
         self._last_memories_used = related_memories
+        try:
+            from backend.services.step_diagnostics import get_active_trace
+
+            tr = get_active_trace()
+            if tr:
+                tr.record_memory_hits_used(related_memories)
+        except Exception:
+            pass
         memory_context = ""
         if related_memories:
             memory_context = "\n=== RELEVANT HISTORICAL MEMORIES ===\n" + "\n".join(
@@ -815,6 +852,13 @@ class ScrumAgent:
 
         if is_planning_task_id(state.ACTIVE_SPRINT_TASK_ID):
             return
+        from backend.services.step_lesson_memory import (
+            format_step_lesson_text,
+            should_persist_step_lesson,
+        )
+
+        if not should_persist_step_lesson(stop_reason, ws):
+            return
         if looks_like_raw_tool_markup(str(result_snippet or "")):
             return
         try:
@@ -829,11 +873,15 @@ class ScrumAgent:
                             files.append(str(f["path"]))
                         elif isinstance(f, str):
                             files.append(f)
-            worked = ", ".join(sorted(tools_used)) if tools_used else "none"
-            lesson = (
-                f"Step stop={stop_reason or 'unknown'}; tools=[{worked}]. "
-                f"{str(result_snippet or '')[:240]}"
+            lesson = format_step_lesson_text(
+                stop_reason,
+                tools_used,
+                result_snippet,
+                files=files[:12],
+                ws=ws,
             )
+            if looks_like_raw_tool_markup(lesson):
+                return
             self.memory.save_step_lesson(
                 self.role,
                 lesson=lesson,
@@ -989,6 +1037,7 @@ class ScrumAgent:
         duplicate_skip: bool = False,
         duplicate_attempt: int = 0,
         tool_call_id: Optional[str] = None,
+        nudge_sink: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         from backend.services.llm_context import prepare_tool_output_parts
 
@@ -1010,6 +1059,15 @@ class ScrumAgent:
             tool_output,
             path=str(arguments.get("path") or "") if tool_name == "read_file" else None,
         )
+        stable_id = str(tool_call_id or "call_0")
+
+        def _push_nudge(content: str) -> None:
+            msg = {"role": "system", "content": content}
+            if nudge_sink is not None:
+                nudge_sink.append(msg)
+            else:
+                messages.append(msg)
+
         for idx, llm_output in enumerate(parts):
             tool_msg: Dict[str, Any] = {
                 "role": "tool",
@@ -1019,18 +1077,13 @@ class ScrumAgent:
             if provider.capabilities.native_tool_name:
                 tool_msg["tool_name"] = tool_name
             else:
-                tool_msg["tool_call_id"] = str(tool_call_id or f"call_{idx}")
+                tool_msg["tool_call_id"] = stable_id if idx == 0 else f"{stable_id}_part{idx}"
             messages.append(tool_msg)
         if len(parts) > 1:
-            messages.append(
-                {
-                    "role": "system",
-                    "content": (
-                        f"Tool '{tool_name}' returned {len(parts)} message part(s) above "
-                        "(large output split like Cursor file chunks). Use all parts — do not re-run "
-                        "the same tool to recover this listing."
-                    ),
-                }
+            _push_nudge(
+                f"Tool '{tool_name}' returned {len(parts)} message part(s) above "
+                "(large output split like Cursor file chunks). Use all parts — do not re-run "
+                "the same tool to recover this listing."
             )
         llm_output = parts[0] if parts else str(tool_output or "")
         # When observation summaries are on, nudges live in === OBSERVATION === only.
@@ -1042,93 +1095,58 @@ class ScrumAgent:
                     lane = get_task_lane(state.ACTIVE_SPRINT_TASK_ID or "") if state.ACTIVE_SPRINT_TASK_ID else ""
                     task = find_task_by_id(state.ACTIVE_SPRINT_TASK_ID or "") if state.ACTIVE_SPRINT_TASK_ID else None
                     if lane == "Needs PO":
-                        messages.append(
-                            {
-                                "role": "system",
-                                "content": (
-                                    f"read_file('{path}') is complete — full content in the tool message above; "
-                                    "summary in === OBSERVATION === below. Do not read this path again. "
-                                    "Produce clarification JSON, then update_board → In Progress."
-                                ),
-                            }
+                        _push_nudge(
+                            f"read_file('{path}') is complete — full content in the tool message above; "
+                            "summary in === OBSERVATION === below. Do not read this path again. "
+                            "Produce clarification JSON, then update_board → In Progress."
                         )
                     else:
                         from backend.services.tool_output_focus import is_dependency_manifest_path
 
                         if is_dependency_manifest_path(path.replace("\\", "/")):
-                            messages.append(
-                                {
-                                    "role": "system",
-                                    "content": _read_file_followup_system_message(path, task=task),
-                                }
-                            )
+                            _push_nudge(_read_file_followup_system_message(path, task=task))
             if duplicate_skip and duplicate_attempt >= 2:
                 from backend.services.duplicate_tool_policy import (
                     _suggested_next_after_duplicate,
                 )
 
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": (
-                            f"=== DUPLICATE TOOL LOOP (call #{duplicate_attempt}) ===\n"
-                            f"Do NOT invoke '{tool_name}' again with the same arguments. "
-                            f"Full output is in the tool message(s) above and === OBSERVATION ===.\n"
-                            f"NEXT: {_suggested_next_after_duplicate(tool_name, arguments)}"
-                        ),
-                    }
+                _push_nudge(
+                    f"=== DUPLICATE TOOL LOOP (call #{duplicate_attempt}) ===\n"
+                    f"Do NOT invoke '{tool_name}' again with the same arguments. "
+                    f"Full output is in the tool message(s) above and === OBSERVATION ===.\n"
+                    f"NEXT: {_suggested_next_after_duplicate(tool_name, arguments)}"
                 )
             elif duplicate_skip and tool_name == "read_file":
                 path = str(arguments.get("path") or "?")
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": (
-                            f"read_file('{path}') duplicate skipped — full file content is in the "
-                            "tool message above (same as the first read this step). "
-                            "Do not read again; call apply_patch with verbatim old_text from that output."
-                        ),
-                    }
+                _push_nudge(
+                    f"read_file('{path}') duplicate skipped — full file content is in the "
+                    "tool message above (same as the first read this step). "
+                    "Do not read again; call apply_patch with verbatim old_text from that output."
                 )
             return
         if duplicate_skip:
-            messages.append(
-                {
-                    "role": "system",
-                    "content": (
-                        f"Already ran '{tool_name}' with identical args — use prior output; "
-                        "change approach or edit files. Do not repeat the same command."
-                    ),
-                }
+            _push_nudge(
+                f"Already ran '{tool_name}' with identical args — use prior output; "
+                "change approach or edit files. Do not repeat the same command."
             )
             return
         if not success:
-            messages.append(
-                {
-                    "role": "system",
-                    "content": (
-                        f"Tool '{tool_name}' failed: {llm_output[:300]}. "
-                        "Do not repeat the same arguments. Try a different path, "
-                        "command, or approach to achieve the task."
-                        + (
-                            " apply_patch failed — call read_file on the same path, "
-                            "then retry with exact old_text from that result. Never use "
-                            "analyze output or pre-loaded context."
-                            if tool_name == "apply_patch"
-                            else ""
-                        )
-                    ),
-                }
+            _push_nudge(
+                f"Tool '{tool_name}' failed: {llm_output[:300]}. "
+                "Do not repeat the same arguments. Try a different path, "
+                "command, or approach to achieve the task."
+                + (
+                    " apply_patch failed — call read_file on the same path, "
+                    "then retry with exact old_text from that result. Never use "
+                    "analyze output or pre-loaded context."
+                    if tool_name == "apply_patch"
+                    else ""
+                )
             )
         elif tool_name == "read_file":
             path = str(arguments.get("path") or "?")
             task = find_task_by_id(state.ACTIVE_SPRINT_TASK_ID or "") if state.ACTIVE_SPRINT_TASK_ID else None
-            messages.append(
-                {
-                    "role": "system",
-                    "content": _read_file_followup_system_message(path, task=task),
-                }
-            )
+            _push_nudge(_read_file_followup_system_message(path, task=task))
         elif tool_name == "run_command":
             exit_code, body = parse_run_command_exit(llm_output)
             command = str(arguments.get("command") or "")
@@ -1138,40 +1156,25 @@ class ScrumAgent:
                     max_keep = int(get_workflow_settings().get("maxInCardLintFixes", 5))
                 except Exception:
                     max_keep = 5
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": (
-                            f"Command returned {len(diagnostics)} problem(s). "
-                            f"Fix at most {max_keep} highest-severity findings relevant to this "
-                            "card's AC (in-card lint budget) with apply_patch/write_file before "
-                            "re-running. Do not clear the whole project on this card — leftover "
-                            "lint is split to related Backlog cards automatically."
-                        ),
-                    }
+                _push_nudge(
+                    f"Command returned {len(diagnostics)} problem(s). "
+                    f"Fix at most {max_keep} highest-severity findings relevant to this "
+                    "card's AC (in-card lint budget) with apply_patch/write_file before "
+                    "re-running. Do not clear the whole project on this card — leftover "
+                    "lint is split to related Backlog cards automatically."
                 )
             elif exit_code is not None and exit_code > 0:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": (
-                            "Command completed with findings (non-zero exit). "
-                            "Fix budgeted issues with apply_patch/write_file, then re-run "
-                            "the lint command once. Do not repeat the same command without making changes."
-                        ),
-                    }
+                _push_nudge(
+                    "Command completed with findings (non-zero exit). "
+                    "Fix budgeted issues with apply_patch/write_file, then re-run "
+                    "the lint command once. Do not repeat the same command without making changes."
                 )
             elif success and exit_code == 0 and not diagnostics:
                 command = str(arguments.get("command") or "")
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": (
-                            f"Command succeeded: {command[:120]}. Do not run the same command again. "
-                            "Proceed to verification (lint/analyze/build) for remaining acceptance criteria, "
-                            "or update_board when the card is complete."
-                        ),
-                    }
+                _push_nudge(
+                    f"Command succeeded: {command[:120]}. Do not run the same command again. "
+                    "Proceed to verification (lint/analyze/build) for remaining acceptance criteria, "
+                    "or update_board when the card is complete."
                 )
 
     def _inject_ac_progress_after_write(self, messages: List[ChatMessage], task_id: Optional[str]) -> None:
@@ -1204,6 +1207,10 @@ class ScrumAgent:
             pass
 
     def _num_ctx_ceiling(self) -> int:
+        if getattr(self, "_plan_outline_no_tools", False):
+            from backend.services.workflow_settings import resolve_plan_outline_num_ctx
+
+            return resolve_plan_outline_num_ctx()
         from backend.services.prompt_budget import resolve_ollama_num_ctx
 
         return resolve_ollama_num_ctx(self.role)
@@ -1214,6 +1221,8 @@ class ScrumAgent:
         *,
         tools: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> None:
+        if getattr(self, "_plan_outline_no_tools", False):
+            tools = None
         if self._step_num_ctx is not None:
             return
         from backend.services.agent_efficiency import dev_num_predict_default
@@ -1289,20 +1298,54 @@ class ScrumAgent:
         self._logged_ctx_clamp = True
         try:
             from backend.services.prompt_budget import describe_num_ctx_clamp
+            from backend.services.workflow_settings import (
+                plan_outline_num_ctx_cap,
+                resolve_plan_outline_num_ctx,
+            )
 
-            fit = describe_num_ctx_clamp(self.role, effective=self._effective_num_ctx())
+            if getattr(self, "_plan_outline_no_tools", False):
+                ws = get_workflow_settings()
+                requested = plan_outline_num_ctx_cap(ws)
+                effective = resolve_plan_outline_num_ctx(ws)
+                fit = describe_num_ctx_clamp(
+                    self.role,
+                    effective=effective,
+                    settings={**ws, "ollamaNumCtxAuto": False},
+                )
+                fit = {
+                    **fit,
+                    "requested": requested,
+                    "effective": effective,
+                    "clamped": effective < requested,
+                    "atFloor": effective < requested,
+                    "label": (
+                        f"num_ctx {requested} → {effective} (VRAM)"
+                        if effective < requested
+                        else f"num_ctx {effective}"
+                    ),
+                }
+            else:
+                fit = describe_num_ctx_clamp(self.role, effective=self._effective_num_ctx())
         except Exception:
             return
         if not fit.get("clamped"):
             return
         add_system_log(self.role, "info", str(fit.get("label") or ""))
         if fit.get("atFloor"):
-            add_system_log(
-                self.role,
-                "warning",
-                "VRAM clamp is at the 4096-token floor — this context cannot hold a "
-                "tool-using agent. Use a smaller model, more VRAM, or expect truncated steps.",
-            )
+            if getattr(self, "_plan_outline_no_tools", False):
+                add_system_log(
+                    self.role,
+                    "info",
+                    "Context auto-sized for markdown plan outline (VRAM fit). "
+                    "Adjust planOutlineNumCtx or disable ollamaNumCtxAuto to tune load time.",
+                )
+            else:
+                add_system_log(
+                    self.role,
+                    "warning",
+                    "VRAM clamp is at the 4096-token floor — this context cannot hold a "
+                    "tool-using agent. Use a smaller model, more VRAM, or expect truncated steps.",
+                )
 
     def _generation_was_length_truncated(self) -> bool:
         usage = getattr(self, "_last_token_usage", None) or {}
@@ -1969,14 +2012,18 @@ class ScrumAgent:
                 if result is not None:
                     return result
 
-        self._last_chat_error = last_error
-        self._last_chat_error_type = last_error_type
-        summary = last_error or "unknown"
+        self._last_chat_error = last_error or last_error_type or "chat returned no response"
+        self._last_chat_error_type = last_error_type or "other"
+        summary = self._last_chat_error
+        try:
+            ctx = self._effective_num_ctx()
+        except Exception:
+            ctx = "?"
         add_system_log(
             self.role,
             "warning",
-            f"All Ollama attempts failed ({provider.base_url}) — last error "
-            f"({last_error_type or 'other'}): {summary[:200]}",
+            f"All Ollama attempts failed ({provider.base_url}) model={self.model} num_ctx={ctx} — "
+            f"last error ({self._last_chat_error_type}): {str(summary)[:200]}",
         )
         return None
 
@@ -2793,6 +2840,43 @@ class ScrumAgent:
 
     def _apply_phase_model_routing(self) -> str:
         """Select Explore vs Patch Ollama model; return model name in use."""
+        from backend.services.workflow_settings import get_workflow_settings
+
+        ws = get_workflow_settings()
+        if self.role == "Product Owner" and getattr(self, "_plan_outline_no_tools", False):
+            from backend.services.agent_efficiency import plan_outline_model
+
+            chosen, reason = plan_outline_model(ws)
+            if not chosen:
+                add_system_log(
+                    self.role,
+                    "error",
+                    f"Plan outline model not configured ({reason}) — set PO primary, "
+                    "planOutlineModel, or discordModelPresetFast in Workflow.",
+                )
+                return str(self.model or "")
+            prev = str(self.model or "")
+            if chosen and chosen != prev:
+                try:
+                    from backend.services.ollama_warmup import maybe_vram_unload_primary, warm_model
+
+                    if ws.get("enableVramAwareModelSwap", True):
+                        maybe_vram_unload_primary(prev, backup=chosen)
+                    warm_model(chosen, timeout_sec=2.0)
+                except Exception:
+                    pass
+                self.model = chosen
+                add_system_log(
+                    self.role,
+                    "info",
+                    f"Plan outline model: {prev or '?'} → {chosen} ({reason})",
+                )
+            elif chosen:
+                self.model = chosen
+            from backend import state
+
+            state.LAST_MODEL_ROUTE_REASON = str(reason or "")
+            return str(self.model or chosen)
         if getattr(self, "_mid_step_backup_switched", False):
             pinned = str(self.model or "").strip()
             if pinned:
@@ -3882,14 +3966,23 @@ class ScrumAgent:
         tools_used: set[str],
     ) -> Optional[str]:
         """Process tool calls; return early-stop message when limits exceeded."""
-        messages.append(assistant_message_to_chat_dict(message))
+        from backend.services.tool_turn_messages import assign_stable_tool_call_ids
+
+        all_calls = list(message.tool_calls or [])
+        tool_call_ids = assign_stable_tool_call_ids(all_calls)
+        asst_dict = assistant_message_to_chat_dict(message)
+        if asst_dict.get("tool_calls"):
+            for idx, tc in enumerate(asst_dict["tool_calls"]):
+                if isinstance(tc, dict) and not tc.get("id"):
+                    tc["id"] = tool_call_ids[idx] if idx < len(tool_call_ids) else f"call_{idx}"
+        messages.append(asst_dict)
         run = get_active_run()
         task_id = state.ACTIVE_SPRINT_TASK_ID
         from backend.agents.registry import AGENT_MAP
 
         agent_id = next((aid for aid, a in AGENT_MAP.items() if a is self), "dev")
         run_id = run.run_id if run else "NO-RUN"
-        all_calls = list(message.tool_calls or [])
+        turn_nudges: List[Dict[str, Any]] = []
         from backend.services.agent_efficiency import apply_tool_turn_cap
 
         phase_name = None
@@ -3953,7 +4046,7 @@ class ScrumAgent:
                 max_tool_failures=max_tool_failures,
             )
 
-        for call in all_calls:
+        for call_index, call in enumerate(all_calls):
             tool_name, arguments, result, early_stop = results_by_id[id(call)]
             if early_stop:
                 return early_stop
@@ -3987,6 +4080,11 @@ class ScrumAgent:
                         content=f"QA {tool_name}: {'pass' if result.success else 'fail'} — {(result.tool_output or '')[:300]}",
                         category="verification",
                     )
+            tc_id = (
+                tool_call_ids[call_index]
+                if call_index < len(tool_call_ids)
+                else str(getattr(call, "id", "") or f"call_{call_index}")
+            )
             self._append_tool_messages(
                 messages,
                 tool_name,
@@ -3995,8 +4093,12 @@ class ScrumAgent:
                 result.success,
                 duplicate_skip=bool(getattr(result, "duplicate_skip", False)),
                 duplicate_attempt=int(getattr(result, "duplicate_attempt", 0) or 0),
-                tool_call_id=str(getattr(call, "id", "") or ""),
+                tool_call_id=tc_id,
+                nudge_sink=turn_nudges,
             )
+
+        if turn_nudges:
+            messages.extend(turn_nudges)
 
         batch = [
             (
@@ -5030,6 +5132,16 @@ class ScrumAgent:
                     "info",
                     f"LLM iteration {iteration}/{max_iterations}",
                 )
+                try:
+                    from backend.services.harness_events import emit_turn_start
+
+                    emit_turn_start(
+                        iteration=iteration,
+                        max_iterations=max_iterations,
+                        agent=self.role,
+                    )
+                except Exception:
+                    pass
                 from backend.services.llm_context import prune_messages_if_needed
 
                 self._inject_tool_loop_deadlock_recovery(messages, task_id)
@@ -5171,8 +5283,12 @@ class ScrumAgent:
                     self._synthetic_read_deadline = None
 
                 if response is None:
-                    err_type = getattr(self, "_last_chat_error_type", None) or "unavailable"
-                    err_detail = str(getattr(self, "_last_chat_error", None) or err_type)
+                    err_type = getattr(self, "_last_chat_error_type", None) or "other"
+                    err_detail = str(
+                        getattr(self, "_last_chat_error", None)
+                        or err_type
+                        or "chat returned no response"
+                    )
                     if not getattr(self, "_chat_attempts_logged", False):
                         log_ollama_call(
                             iteration,
@@ -5399,6 +5515,34 @@ class ScrumAgent:
                     tool_call_recovery_attempted=tool_recovery_attempted,
                     tool_call_recovery_source=tool_recovery_source or "",
                 )
+                try:
+                    from backend.services.harness_events import emit_turn_end, emit_usage_delta
+                    from backend.services.step_diagnostics import get_active_trace
+
+                    emit_turn_end(
+                        iteration=iteration,
+                        max_iterations=max_iterations,
+                        tool_calls=tool_call_names,
+                        text_chars=text_chars,
+                    )
+                    trace = get_active_trace()
+                    static_tok = None
+                    dynamic_tok = None
+                    if trace is not None:
+                        static_tok = getattr(trace, "prompt_tokens_static_at_first_call", None)
+                        dynamic_tok = getattr(trace, "prompt_tokens_dynamic_at_first_call", None)
+                    emit_usage_delta(
+                        iteration=iteration,
+                        prompt_tokens=int(usage.get("promptTokens") or 0),
+                        eval_tokens=int(usage.get("evalTokens") or 0),
+                        total_tokens=int(usage.get("totalTokens") or 0),
+                        prompt_tokens_static=static_tok,
+                        prompt_tokens_dynamic=dynamic_tok,
+                        done_reason=str(usage.get("doneReason") or "") or None,
+                        model=str(self.model or model_in_use or "") or None,
+                    )
+                except Exception:
+                    pass
                 if (
                     self.role == "Developer"
                     and not tool_call_names
@@ -6316,8 +6460,10 @@ class ScrumAgent:
 
         stream = self._chat(full_messages, stream=True)
         if stream is None:
-            err_type = getattr(self, "_last_chat_error_type", None) or "unavailable"
-            err_detail = str(getattr(self, "_last_chat_error", None) or err_type)
+            err_type = getattr(self, "_last_chat_error_type", None) or "other"
+            err_detail = str(
+                getattr(self, "_last_chat_error", None) or err_type or "chat returned no response"
+            )
             yield self._outcome_for_failed_chat(err_type, err_detail)
             return
 

@@ -75,7 +75,7 @@ def test_build_semantic_sprint_context_empty_without_index():
 
     initialize()
     reset_workflow_settings()
-    block, paths = build_semantic_sprint_context(
+    block, paths, _details = build_semantic_sprint_context(
         {"title": "Auth login", "description": "Implement JWT"},
         max_chars=4000,
     )

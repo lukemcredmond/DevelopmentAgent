@@ -702,7 +702,10 @@ export interface WorkflowSettings {
   qdrantApiKeyConfigured?: boolean
   embedModel?: string
   llmProvider?: 'ollama' | 'openai_compat' | string
-  llmProviderPreset?: 'ollama' | 'lmstudio' | 'custom' | string
+  llmProviderPreset?: 'ollama' | 'lmstudio' | 'openrouter' | 'custom' | string
+  openRouterHttpReferer?: string
+  openRouterAppTitle?: string
+  embedProviderPreset?: 'ollama' | 'openai_compat' | 'huggingface' | string
   llmBaseUrl?: string
   llmApiKey?: string
   embedProvider?: 'inherit' | 'ollama' | 'openai_compat' | string
@@ -737,6 +740,8 @@ export interface WorkflowSettings {
   enableSemanticSprintContext?: boolean
   enableHybridSearch?: boolean
   semanticMinScore?: number
+  memoryMinScore?: number
+  enableSemanticRerank?: boolean
   semanticSprintTopK?: number
   sprintFileContextMode?: 'excerpt' | 'full' | string
   enableObservationSummaries?: boolean
@@ -750,7 +755,8 @@ export interface WorkflowSettings {
   adrPostStepExtractMaxPerStep?: number
   enableLlmModelRationale?: boolean
   toolOutputEchoStopAfter?: number
-  enableStepLessonMemory?: boolean
+    enableStepLessonMemory?: boolean
+    stepLessonMemoryOnSuccess?: boolean
   enableDevCoreMemoryBlock?: boolean
   enableCardLedger?: boolean
   enableDevIdeation?: boolean
@@ -1461,7 +1467,10 @@ export interface ConfigPayload {
   crBackupModel?: string
   qaBackupModel?: string
   llmProvider?: 'ollama' | 'openai_compat' | string
-  llmProviderPreset?: 'ollama' | 'lmstudio' | 'custom' | string
+  llmProviderPreset?: 'ollama' | 'lmstudio' | 'openrouter' | 'custom' | string
+  openRouterHttpReferer?: string
+  openRouterAppTitle?: string
+  embedProviderPreset?: 'ollama' | 'openai_compat' | 'huggingface' | string
   llmBaseUrl?: string
 }
 
@@ -1643,7 +1652,10 @@ export interface WorkflowSettingsPayload {
   qdrantApiKeyConfigured?: boolean
   embedModel?: string
   llmProvider?: 'ollama' | 'openai_compat' | string
-  llmProviderPreset?: 'ollama' | 'lmstudio' | 'custom' | string
+  llmProviderPreset?: 'ollama' | 'lmstudio' | 'openrouter' | 'custom' | string
+  openRouterHttpReferer?: string
+  openRouterAppTitle?: string
+  embedProviderPreset?: 'ollama' | 'openai_compat' | 'huggingface' | string
   llmBaseUrl?: string
   llmApiKey?: string
   embedProvider?: 'inherit' | 'ollama' | 'openai_compat' | string
@@ -1678,6 +1690,8 @@ export interface WorkflowSettingsPayload {
   enableSemanticSprintContext?: boolean
   enableHybridSearch?: boolean
   semanticMinScore?: number
+  memoryMinScore?: number
+  enableSemanticRerank?: boolean
   semanticSprintTopK?: number
   sprintFileContextMode?: 'excerpt' | 'full' | string
   enableObservationSummaries?: boolean
@@ -1691,7 +1705,8 @@ export interface WorkflowSettingsPayload {
   adrPostStepExtractMaxPerStep?: number
   enableLlmModelRationale?: boolean
   toolOutputEchoStopAfter?: number
-  enableStepLessonMemory?: boolean
+    enableStepLessonMemory?: boolean
+    stepLessonMemoryOnSuccess?: boolean
   enableDevCoreMemoryBlock?: boolean
   enableCardLedger?: boolean
   enableDevIdeation?: boolean
@@ -2236,7 +2251,10 @@ export const DEFAULT_WORKFLOW_SETTINGS: WorkflowSettings = {
   llmProviderPreset: 'ollama',
   llmBaseUrl: 'http://localhost:11434',
   embedProvider: 'ollama',
+  embedProviderPreset: 'ollama',
   embedBaseUrl: 'http://localhost:11434',
+  openRouterHttpReferer: 'http://127.0.0.1:6767',
+  openRouterAppTitle: 'AllHands',
   ollamaNumCtx: 32768,
   ollamaNumCtxByRole: {},
   ollamaNumCtxAuto: true,
@@ -2264,6 +2282,8 @@ export const DEFAULT_WORKFLOW_SETTINGS: WorkflowSettings = {
   enableSemanticSprintContext: true,
   enableHybridSearch: true,
   semanticMinScore: 0.35,
+  memoryMinScore: 0.35,
+  enableSemanticRerank: false,
   semanticSprintTopK: 3,
   sprintFileContextMode: 'excerpt',
   enableObservationSummaries: true,
@@ -2278,6 +2298,7 @@ export const DEFAULT_WORKFLOW_SETTINGS: WorkflowSettings = {
   enableLlmModelRationale: false,
   toolOutputEchoStopAfter: 2,
   enableStepLessonMemory: true,
+  stepLessonMemoryOnSuccess: false,
   enableDevCoreMemoryBlock: true,
   enableCardLedger: true,
   enableDevIdeation: true,

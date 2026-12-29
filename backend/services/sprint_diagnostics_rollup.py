@@ -197,6 +197,11 @@ def build_sprint_diagnostics_rollup(
 
     from backend.services.sprint_throughput import enrich_rollup_throughput
 
+    from backend.services.feature_similarity import get_sprint_merge_counters
+    from backend.services.owning_file import build_board_owning_file_metrics
+
+    owning_metrics = build_board_owning_file_metrics()
+    merge_counters = get_sprint_merge_counters()
     base = {
         "projectId": project_id or state.CURRENT_PROJECT_ID,
         "window": {
@@ -231,6 +236,12 @@ def build_sprint_diagnostics_rollup(
         "visitCapLatchStepRate": (
             round(visit_cap_latch_steps / steps_total, 3) if steps_total else 0.0
         ),
+        "distinctOwningFiles": int(owning_metrics.get("distinctOwningFiles") or 0),
+        "cardsPerFile": owning_metrics.get("cardsPerFile") or {},
+        "filesWithMultipleOwners": owning_metrics.get("filesWithMultipleOwners") or {},
+        "mergedThisSprint": int(merge_counters.get("mergedThisSprint") or 0),
+        "deferredMerges": int(merge_counters.get("deferredMerges") or 0),
+        "newFilesCreated": int(owning_metrics.get("newFilesCreated") or 0),
     }
     return enrich_rollup_throughput(base)
 

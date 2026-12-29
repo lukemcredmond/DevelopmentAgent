@@ -97,6 +97,10 @@ STEP_TOOL_FINGERPRINT_KEYS: List[Any] = []
 STEP_TOOL_BLOCK_KEYS: List[Any] = []
 
 STEP_FILE_READS: Dict[str, str] = {}
+# safe_path -> {mtime_ns, size} at last read_file in this step (stale patch guard).
+STEP_FILE_READ_META: Dict[str, Dict[str, int]] = {}
+# Git porcelain lines or path->hash at sprint step start (step diff scope).
+STEP_START_FILE_SNAPSHOT: Optional[Dict[str, Any]] = None
 # Per-step repeats of path-based tool failures (read_file/list_dir/etc.) — key tool\\0path
 STEP_PATH_TOOL_FAILURES: Dict[str, int] = {}
 
@@ -120,5 +124,9 @@ SPRINT_PROMPT_ROTATION_BLOCKS: List[str] = []
 SPRINT_PROMPT_ROTATION_NAMES: List[str] = []
 SPRINT_PROMPT_FIXED_PREFIX: str = ""
 SPRINT_PROMPT_FIXED_SUFFIX: str = ""
+
+# Per-step API overrides (cleared after run_sprint_step).
+LEAN_HARNESS_STEP: bool = False
+PLAN_HARNESS_STEP: bool = False
 
 storage = ProjectStorage()

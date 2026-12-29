@@ -563,6 +563,7 @@ def write_workspace_file(path: str, content: str, author: Optional[str] = None) 
 
 def clear_step_file_reads() -> None:
     state.STEP_FILE_READS.clear()
+    state.STEP_FILE_READ_META.clear()
     state.STEP_PATH_TOOL_FAILURES.clear()
     state.STEP_PATCH_FAILURES.clear()
 
@@ -635,6 +636,12 @@ def record_step_file_read(path: str, content: str) -> None:
     if not content or content.startswith("Error:"):
         return
     state.STEP_FILE_READS[safe_path] = content
+    try:
+        abs_path = os.path.join(state.WORKSPACE_DIR, safe_path)
+        st = os.stat(abs_path)
+        state.STEP_FILE_READ_META[safe_path] = {"mtime_ns": int(st.st_mtime_ns), "size": int(st.st_size)}
+    except OSError:
+        state.STEP_FILE_READ_META.pop(safe_path, None)
 
 
 def invalidate_step_file_read(path: str) -> None:
@@ -643,6 +650,7 @@ def invalidate_step_file_read(path: str) -> None:
     except ValueError:
         return
     state.STEP_FILE_READS.pop(safe_path, None)
+    state.STEP_FILE_READ_META.pop(safe_path, None)
 
 
 def invalidate_read_file_tracking_for_path(path: str) -> None:
@@ -835,6 +843,22 @@ def apply_workspace_patch(path: str, old_text: str, new_text: str) -> str:
             f"Error: apply_patch requires read_file on '{path}' in this step first. "
             f"Call read_file, then retry with old_text copied exactly from that output."
         )
+
+    meta = state.STEP_FILE_READ_META.get(safe_path)
+    if meta and state.ACTIVE_SPRINT_TASK_ID:
+        try:
+            abs_path = os.path.join(state.WORKSPACE_DIR, safe_path)
+            st = os.stat(abs_path)
+            if int(st.st_mtime_ns) != int(meta.get("mtime_ns") or 0) or int(st.st_size) != int(
+                meta.get("size") or -1
+            ):
+                invalidate_read_file_tracking_for_path(path)
+                return (
+                    f"Error: '{path}' changed on disk since your last read_file in this step. "
+                    f"Call read_file('{path}') again, then apply_patch with old_text from that output."
+                )
+        except OSError:
+            pass
 
     if state.ACTIVE_SPRINT_TASK_ID:
         try:

@@ -103,6 +103,8 @@ class StepEconomics:
     identical_text_reject_count: int = 0
     runaway_generation_aborted: bool = False
     wasted_ms_estimate: int = 0
+    native_tool_call_rate: Optional[float] = None
+    prompt_tokens_at_first_call: Optional[int] = None
 
     @property
     def tokens_per_sec(self) -> Optional[float]:
@@ -250,6 +252,8 @@ def economics_from_diagnostics(payload: Dict[str, Any]) -> StepEconomics:
         identical_text_reject_count=int(payload.get("identicalTextRejectCount") or 0),
         runaway_generation_aborted=bool(payload.get("runawayGenerationAborted")),
         wasted_ms_estimate=_estimate_wasted_ms(payload),
+        native_tool_call_rate=payload.get("nativeToolCallRate"),
+        prompt_tokens_at_first_call=payload.get("promptTokensAtFirstCall"),
     )
 
 

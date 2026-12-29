@@ -159,6 +159,24 @@ class TestCapacityAndKvHints:
         result = run_preflight({"enableSemanticSearch": False, "llmHostVramMb": 12288})
         assert _check(result, "inference_capacity")["status"] == STATUS_OK
 
+    def test_vram_auto_blind_when_remote_unknown(self, healthy_endpoint, monkeypatch):
+        monkeypatch.setattr(
+            "backend.services.llm_capacity.endpoint_is_local",
+            lambda _url: False,
+        )
+        result = run_preflight(
+            {
+                "enableSemanticSearch": False,
+                "llmBaseUrl": "http://192.168.1.50:11434",
+                "ollamaNumCtxAuto": True,
+                "llmHostVramMb": 0,
+            }
+        )
+        check = _check(result, "vram_auto_blind")
+        assert check["status"] == STATUS_WARN
+        assert "ollamaNumCtxAuto" in check["detail"]
+        assert "llmHostVramMb" in check["fix"]
+
     def test_f16_kv_cache_warns(self, healthy_endpoint):
         result = run_preflight({"enableSemanticSearch": False, "ollamaKvCacheType": "f16"})
         check = _check(result, "kv_cache")

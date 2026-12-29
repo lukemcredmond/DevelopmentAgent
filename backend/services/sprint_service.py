@@ -1398,6 +1398,20 @@ def _set_needs_user_fields(task: Dict[str, Any], msg: str, *, kind: str = "stuck
 
 def _redirect_to_needs_po(task_id: str, task: Dict[str, Any], msg: str, *, kind: str = "clarification") -> bool:
     """Route clarification-shaped escalations to Needs PO instead of Needs User."""
+    try:
+        from backend.services.card_lint_scope import card_has_owned_lint_to_fix
+        from backend.services.needs_user_guard import reroute_tool_blocker_to_dev
+
+        if card_has_owned_lint_to_fix(task):
+            reroute_tool_blocker_to_dev(task_id, task, "owned lint diagnostics — Developer must fix code")
+            add_system_log(
+                "System",
+                "info",
+                f"{task_id}: needs_po_skipped_lint — staying on Developer for owned lint findings",
+            )
+            return False
+    except Exception:
+        pass
     ws = get_workflow_settings()
     if ws.get("autonomousMode"):
         task.pop("poAutoSkip", None)
@@ -2523,9 +2537,18 @@ def _mark_sprint_step_start() -> str:
     except Exception:
         state.SPRINT_STEP_STARTED_MONO = None
     state.STEP_FILE_READS.clear()
+    state.STEP_FILE_READ_META.clear()
     state.STEP_PATH_TOOL_FAILURES.clear()
     state.STEP_PATCH_FAILURES.clear()
     state.DEV_STEP_READ_ONLY_NO_EDITS = False
+    try:
+        from backend.services.dev_autonomy import apply_plan_mode_to_step_state
+        from backend.services.step_file_snapshot import capture_step_start_file_snapshot
+
+        apply_plan_mode_to_step_state()
+        state.STEP_START_FILE_SNAPSHOT = capture_step_start_file_snapshot()
+    except Exception:
+        state.STEP_START_FILE_SNAPSHOT = None
     from backend.services.tool_cache import clear_tool_cache
 
     clear_tool_cache()
@@ -2775,6 +2798,27 @@ def _inject_sprint_context(
     from backend.services.prompt_sections import FocusContext, compose_prompt
 
     ws = get_workflow_settings()
+    from backend.services.dev_harness import effective_lean_harness
+
+    from backend.services.dev_autonomy import plan_mode_active
+
+    if effective_lean_harness(ws) and agent_role == "Developer":
+        base = build_task_prompt(active_task, brief, agent_role=agent_role)
+        lean_parts = [base]
+        force_patch_note = build_dev_turn_action_required(active_task, agent_role)
+        if force_patch_note:
+            lean_parts.append(force_patch_note)
+        if plan_mode_active(ws):
+            lean_parts.append(
+                "### PLAN MODE\n"
+                "Do not call apply_patch, write_file, or delete_file. "
+                "Use read_file/grep/list_dir only. End with ### NOTES (approach) and a bullet list of files to edit."
+            )
+        lean_parts.append(instructions)
+        composed = "\n\n".join(lean_parts)
+        state.LAST_SPRINT_USER_PROMPT = composed
+        return composed
+
     from backend.services.workflow_settings import get_execution_profile
 
     implementer = get_execution_profile(ws) == "implementer"
@@ -2783,6 +2827,7 @@ def _inject_sprint_context(
     num_ctx = initial_ollama_num_ctx(agent_role)
     slim_dev_prompt = agent_role == "Developer" and _should_slim_dev_prompt(active_task)
     semantic_block, sem_paths = "", []
+    sem_hit_details: list = []
     graph_block = ""
     file_block, file_paths = "", []
     context_block = ""
@@ -2841,9 +2886,9 @@ def _inject_sprint_context(
             fut_sem = pool.submit(_build_semantic)
             fut_graph = pool.submit(_build_graph)
             try:
-                semantic_block, sem_paths = fut_sem.result()
+                semantic_block, sem_paths, sem_hit_details = fut_sem.result()
             except Exception:
-                semantic_block, sem_paths = "", []
+                semantic_block, sem_paths, sem_hit_details = "", [], []
             try:
                 graph_block = fut_graph.result() or ""
             except Exception:
@@ -2927,8 +2972,7 @@ def _inject_sprint_context(
         set_last_sprint_context_sources,
     )
 
-    set_last_sprint_context_sources(
-        build_context_sources_snapshot(
+    snap = build_context_sources_snapshot(
             task_id=task_id,
             agent_role=agent_role,
             local_slm=local_slm,
@@ -2938,7 +2982,20 @@ def _inject_sprint_context(
             pack_mode=pack_mode,
             codebase_pack_chars=len(codebase_pack or ""),
         )
-    )
+    set_last_sprint_context_sources(snap)
+    try:
+        from backend.services.step_diagnostics import get_active_trace
+
+        tr = get_active_trace()
+        if tr and str(tr.task_id) == str(task_id):
+            fb = active_task.get("retrievalFeedback")
+            tr.record_sprint_retrieval_context(
+                context_sources=snap,
+                semantic_hits=sem_hit_details,
+                retrieval_feedback=fb if isinstance(fb, dict) else None,
+            )
+    except Exception:
+        pass
 
     use_focus_compose = False
     if local_slm:
@@ -3099,11 +3156,15 @@ def _inject_sprint_context(
         state.SPRINT_PROMPT_FIXED_PREFIX = "\n\n".join(parts)
         state.SPRINT_PROMPT_FIXED_SUFFIX = instructions
         rot0 = state.SPRINT_PROMPT_ROTATION_BLOCKS[0] if state.SPRINT_PROMPT_ROTATION_BLOCKS else ""
-        return "\n\n".join([state.SPRINT_PROMPT_FIXED_PREFIX, rot0, state.SPRINT_PROMPT_FIXED_SUFFIX])
+        composed = "\n\n".join([state.SPRINT_PROMPT_FIXED_PREFIX, rot0, state.SPRINT_PROMPT_FIXED_SUFFIX])
+        state.LAST_SPRINT_USER_PROMPT = composed
+        return composed
     state.SPRINT_PROMPT_FIXED_PREFIX = ""
     state.SPRINT_PROMPT_FIXED_SUFFIX = ""
     parts.append(instructions)
-    return "\n\n".join(parts)
+    composed = "\n\n".join(parts)
+    state.LAST_SPRINT_USER_PROMPT = composed
+    return composed
 
 
 def _qa_result_indicates_failure(result: str) -> bool:
@@ -4020,6 +4081,11 @@ def run_po_plan_outline(brief: str, ollama_url: str) -> str:
     agent_po.ollama_url = ollama_url
     normalize_board_lanes(state.SHARED_BOARD)
     ws = get_workflow_settings()
+    from backend.services.plan_outline_preflight import plan_outline_llm_readiness
+
+    preflight_msg = plan_outline_llm_readiness(ws)
+    if preflight_msg:
+        add_system_log("Product Owner", "warning", preflight_msg)
     num_ctx = int(ws.get("numCtx") or 8192)
     brief_text = truncate_brief(brief, num_ctx)
     previous_outline = str(state.PROJECT_PLAN_OUTLINE or "")
@@ -4033,23 +4099,33 @@ def run_po_plan_outline(brief: str, ollama_url: str) -> str:
 
     explore_notes = ""
     outline = ""
+    skip_explore = bool(ws.get("planOutlineSkipExploreWhenConstrained", True)) and bool(
+        preflight_msg
+    )
     try:
         set_active_sprint_context(PLANNING_OUTLINE_TASK_ID, "Product Owner")
-        explore_result = agent_po.execute_step(
-            build_plan_outline_explore_prompt(
-                brief_text,
-                planning_guidance=guidance,
-                dod_block=dod,
-            ),
-            max_iterations=explore_iters,
-        )
-        if explore_result and not _result_is_max_iterations(explore_result) and not _is_llm_call_failed(
-            explore_result
-        ):
-            if _plan_outline_is_ready(explore_result, brief_text):
-                outline = explore_result
-            else:
-                explore_notes = explore_result.strip()[:4000]
+        if not skip_explore:
+            explore_result = agent_po.execute_step(
+                build_plan_outline_explore_prompt(
+                    brief_text,
+                    planning_guidance=guidance,
+                    dod_block=dod,
+                ),
+                max_iterations=explore_iters,
+            )
+            if explore_result and not _result_is_max_iterations(explore_result) and not _is_llm_call_failed(
+                explore_result
+            ):
+                if _plan_outline_is_ready(explore_result, brief_text):
+                    outline = explore_result
+                else:
+                    explore_notes = explore_result.strip()[:4000]
+        else:
+            add_system_log(
+                "Product Owner",
+                "info",
+                "Skipping plan outline explore — constrained inference host (write-only path).",
+            )
     finally:
         clear_active_sprint_context()
 
@@ -6975,23 +7051,45 @@ def _run_parallel_independent_dev_batch(brief: str, ollama_url: str) -> int:
 
     from concurrent.futures import ThreadPoolExecutor
 
+    from backend.services.card_worktree import card_worktree_scope, worktrees_enabled
+
+    def _dev_step_in_scope(card: Dict[str, Any]) -> None:
+        tid = str(card.get("id") or "")
+        with card_worktree_scope(tid):
+            _run_developer_step(card, brief)
+
+    parallel_workers = 1
+    if worktrees_enabled(ws) and int(ws.get("maxParallelDevCards") or 1) > 1:
+        parallel_workers = min(limit, len(cards))
+
     agent_dev.ollama_url = ollama_url
     ran = 0
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        for idx, card in enumerate(cards):
-            if state.SPRINT_CANCEL:
-                break
-            next_card = cards[idx + 1] if idx + 1 < len(cards) else None
-            fut = None
-            if next_card is not None:
-                fut = pool.submit(_prefetch_dev_sprint_context, next_card, brief)
-            _run_developer_step(card, brief)
-            ran += 1
-            if fut is not None:
+    with ThreadPoolExecutor(max_workers=parallel_workers) as pool:
+        if parallel_workers > 1:
+            futures = [pool.submit(_dev_step_in_scope, card) for card in cards]
+            for fut in futures:
+                if state.SPRINT_CANCEL:
+                    break
                 try:
                     fut.result()
+                    ran += 1
                 except Exception:
                     pass
+        else:
+            for idx, card in enumerate(cards):
+                if state.SPRINT_CANCEL:
+                    break
+                next_card = cards[idx + 1] if idx + 1 < len(cards) else None
+                fut = None
+                if next_card is not None:
+                    fut = pool.submit(_prefetch_dev_sprint_context, next_card, brief)
+                _dev_step_in_scope(card)
+                ran += 1
+                if fut is not None:
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
     add_system_log(
         "System",
         "info",
@@ -7274,6 +7372,18 @@ def _select_sprint_step_handler() -> Tuple[Optional[str], Optional[Dict[str, Any
             return "dev_recovery", dict(exhausted[0])
         return handler, active
 
+    from backend.services.dev_harness import is_lean_dev_harness
+
+    if is_lean_dev_harness(get_workflow_settings()):
+        if runnable:
+            return "dev", dict(runnable[0])
+        if pending_recovery:
+            return "dev_recovery", dict(pending_recovery[0])
+        claimed_nd = _claim_needs_dev_lane()
+        if claimed_nd:
+            return claimed_nd
+        return _idle_recovery()
+
     if profile == "implementer":
         if needs_po_task and not task_has_ready_spec(needs_po_task):
             if runnable:
@@ -7314,8 +7424,10 @@ def _select_sprint_step_handler() -> Tuple[Optional[str], Optional[Dict[str, Any
     return _idle_recovery()
 
 
-def run_sprint_step(brief: str, ollama_url: str) -> None:
+def run_sprint_step(brief: str, ollama_url: str, *, lean: bool = False, plan: bool = False) -> None:
     brief = resolve_brief_for_sprint(brief)
+    state.LEAN_HARNESS_STEP = bool(lean)
+    state.PLAN_HARNESS_STEP = bool(plan)
     agent_dev.ollama_url = ollama_url
     agent_po.ollama_url = ollama_url
     agent_qa.ollama_url = ollama_url
@@ -7430,6 +7542,8 @@ def run_sprint_step(brief: str, ollama_url: str) -> None:
             )
         raise
     finally:
+        state.LEAN_HARNESS_STEP = False
+        state.PLAN_HARNESS_STEP = False
         _finish_sprint_session(handler)
         clear_active_sprint_context()
         state.SPRINT_STEP_STARTED_AT = None
@@ -7862,6 +7976,9 @@ def _run_auto_sprint_body(
     except Exception:
         pass
     brief = resolve_brief_for_sprint(brief)
+    from backend.services.feature_similarity import reset_sprint_merge_counters
+
+    reset_sprint_merge_counters()
     from backend.services.backlog_preflight import log_backlog_preflight_warnings
 
     log_backlog_preflight_warnings()

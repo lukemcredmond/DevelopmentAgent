@@ -15,6 +15,10 @@ from backend.services.logs import add_system_log
 
 MAX_FILES_PER_PROJECT = 50
 TraceStatus = Literal["running", "complete"]
+
+# Below this median decode rate (eval tokens / eval ms), flag slow_inference when LLM dominates wall time.
+SLOW_INFERENCE_EVAL_TOK_PER_SEC = 35.0
+SLOW_INFERENCE_OLLAMA_WALL_SHARE = 0.85
 _WRITE_TOOLS = frozenset({"write_file", "apply_patch"})
 _PATH_TOOLS = frozenset({"read_file", "list_dir", "glob_file_search", "grep"})
 _FILE_SUMMARY_RE = re.compile(r"^([^\s(]+)")
@@ -117,6 +121,54 @@ def _time_to_first_write_ms(trace: "StepDiagnosticsTracker") -> Optional[int]:
     return None
 
 
+def _eval_tok_per_sec(eval_tokens: int, eval_ms: Optional[int]) -> Optional[float]:
+    if eval_ms is None or int(eval_ms) <= 0 or int(eval_tokens) <= 0:
+        return None
+    return round(int(eval_tokens) / (int(eval_ms) / 1000.0), 2)
+
+
+def _median_eval_tok_per_sec(calls: List[Dict[str, Any]]) -> Optional[float]:
+    rates: List[float] = []
+    for call in calls or []:
+        if not isinstance(call, dict):
+            continue
+        rate = _eval_tok_per_sec(int(call.get("evalTokens") or 0), call.get("evalMs"))
+        if rate is not None and rate > 0:
+            rates.append(rate)
+    if not rates:
+        return None
+    rates.sort()
+    mid = len(rates) // 2
+    if len(rates) % 2:
+        return rates[mid]
+    return round((rates[mid - 1] + rates[mid]) / 2.0, 2)
+
+
+def _inference_slow_bottleneck(
+    *,
+    ollama_calls: List[Dict[str, Any]],
+    duration_ms: int,
+    ollama_ms_total: int,
+) -> bool:
+    if duration_ms <= 0 or not ollama_calls:
+        return False
+    share = float(ollama_ms_total) / float(duration_ms)
+    if share < SLOW_INFERENCE_OLLAMA_WALL_SHARE:
+        return False
+    median = _median_eval_tok_per_sec(ollama_calls)
+    return median is not None and median < SLOW_INFERENCE_EVAL_TOK_PER_SEC
+
+
+def capture_inference_capacity_snapshot() -> Dict[str, Any]:
+    """VRAM/capacity of the configured inference host (for step diagnostics)."""
+    try:
+        from backend.services.llm_capacity import resolve_inference_capacity
+
+        return resolve_inference_capacity().to_dict()
+    except Exception:
+        return {"known": False, "source": "unknown"}
+
+
 def _parse_ts(value: str) -> Optional[datetime]:
     text = str(value or "").strip()
     if not text:
@@ -191,6 +243,14 @@ def _infer_primary_bottleneck(
         return "text_rejection_loop"
     if exit_r == "explore_budget_exhausted":
         return "explore_budget"
+    duration_ms = int((datetime.now() - trace.started_monotonic).total_seconds() * 1000)
+    ollama_ms = sum(int(c.get("durationMs") or 0) for c in (trace.ollama_calls or []))
+    if _inference_slow_bottleneck(
+        ollama_calls=trace.ollama_calls or [],
+        duration_ms=duration_ms,
+        ollama_ms_total=ollama_ms,
+    ):
+        return "slow_inference"
     return "none"
 
 
@@ -242,6 +302,14 @@ def infer_primary_bottleneck_from_payload(payload: Dict[str, Any]) -> str:
     if str(payload.get("exitReason") or "") == "read_only_no_edits":
         if int(payload.get("evalTokensTotal") or 0) >= 512:
             return "text_only_generation"
+    duration_ms = int(payload.get("durationMs") or 0)
+    ollama_ms = int(payload.get("ollamaMsTotal") or 0)
+    if _inference_slow_bottleneck(
+        ollama_calls=[c for c in (payload.get("ollamaCalls") or []) if isinstance(c, dict)],
+        duration_ms=duration_ms,
+        ollama_ms_total=ollama_ms,
+    ):
+        return "slow_inference"
     return "none"
 
 
@@ -267,6 +335,8 @@ def build_performance_summary(
         isinstance(e, dict) and e.get("kind") == "backup_model_skipped_recovery_ok"
         for e in events
     )
+    ollama_ms = sum(int(c.get("durationMs") or 0) for c in (trace.ollama_calls or []))
+    median_tps = _median_eval_tok_per_sec(trace.ollama_calls or [])
     return {
         "timeToFirstWriteMs": _time_to_first_write_ms(trace),
         "markdownRecovery": markdown_recovery,
@@ -277,6 +347,8 @@ def build_performance_summary(
             exit_reason=exit_reason,
             card_state=card_state,
         ),
+        "medianEvalTokPerSec": median_tps,
+        "ollamaWallShare": round(ollama_ms / max(1, duration_ms), 3) if duration_ms > 0 else None,
         "fastSuccess": bool(
             writes_succeeded > 0 and native_rate >= 0.5 and duration_ms < 120_000
         ),
@@ -336,6 +408,11 @@ class StepDiagnosticsTracker:
         self.native_tool_calls_before_recovery = 0
         self.recovery_only_tool_calls = 0
         self.prompt_tokens_at_first_call: Optional[int] = None
+        self.prompt_tokens_static_at_first_call: Optional[int] = None
+        self.prompt_tokens_dynamic_at_first_call: Optional[int] = None
+        self.workspace_root: str = ""
+        self.workspace_fingerprint: str = ""
+        self.step_invocation_id: str = ""
         self.runaway_generation_aborted = False
         self.llm_iterations_used = 0
         self.llm_iterations_max = 0
@@ -357,6 +434,74 @@ class StepDiagnosticsTracker:
         self.backup_switch_outcome: str = ""
         self.text_reject_content_hash: str = ""
         self.text_reject_content_hash_count: int = 0
+        self.retrieval_context_sources: Optional[Dict[str, Any]] = None
+        self.semantic_hits: List[Dict[str, Any]] = []
+        self.memory_hits_used: List[Dict[str, Any]] = []
+        self.retrieval_feedback: Optional[Dict[str, Any]] = None
+        self._retrieval_memory_logged = False
+        self.inference_capacity: Optional[Dict[str, Any]] = None
+
+    def record_sprint_retrieval_context(
+        self,
+        *,
+        context_sources: Optional[Dict[str, Any]] = None,
+        semantic_hits: Optional[List[Dict[str, Any]]] = None,
+        retrieval_feedback: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if context_sources:
+            self.retrieval_context_sources = dict(context_sources)
+        if semantic_hits is not None:
+            self.semantic_hits = [
+                {
+                    "path": str(h.get("path") or ""),
+                    "score": round(float(h.get("score") or 0), 4),
+                    "source": str(h.get("source") or ""),
+                    "denseScore": h.get("denseScore"),
+                }
+                for h in semantic_hits
+                if isinstance(h, dict)
+            ][:20]
+        if retrieval_feedback is not None:
+            self.retrieval_feedback = dict(retrieval_feedback)
+        self._flush_checkpoint(force=False)
+
+    def record_memory_hits_used(self, hits: List[Dict[str, Any]]) -> None:
+        if self._retrieval_memory_logged:
+            return
+        self._retrieval_memory_logged = True
+        summarized: List[Dict[str, Any]] = []
+        for m in hits or []:
+            if not isinstance(m, dict):
+                continue
+            summarized.append(
+                {
+                    "id": str(m.get("id") or "")[:64],
+                    "category": str(m.get("category") or ""),
+                    "score": round(float(m.get("score") or 0), 4),
+                    "contentPreview": str(m.get("content") or "")[:200],
+                }
+            )
+        self.memory_hits_used = summarized[:10]
+        self._flush_checkpoint(force=False)
+
+    def _note_prompt_static_dynamic_from_active_user_message(self) -> None:
+        if self.prompt_tokens_static_at_first_call is not None:
+            return
+        try:
+            from backend.services.prompt_sections import estimate_prompt_part_chars
+
+            hint = getattr(state, "LAST_SPRINT_USER_PROMPT", "") or ""
+            parts = estimate_prompt_part_chars(str(hint))
+            static_chars = int(parts.get("promptCharsStatic") or 0)
+            dynamic_chars = int(parts.get("promptCharsDynamic") or 0)
+            if static_chars + dynamic_chars <= 0:
+                return
+            total_chars = static_chars + dynamic_chars
+            scale = float(self.prompt_tokens_at_first_call or 0) / float(total_chars)
+            self.prompt_tokens_static_at_first_call = int(static_chars * scale)
+            self.prompt_tokens_dynamic_at_first_call = int(dynamic_chars * scale)
+        except Exception:
+            pass
 
     def note_resolved_edit_target(self, path: str) -> None:
         norm = str(path or "").strip().replace("\\", "/")
@@ -437,6 +582,14 @@ class StepDiagnosticsTracker:
             entry["doneReason"] = str(done_reason)
         if self.prompt_tokens_at_first_call is None and int(prompt_tokens or 0) > 0:
             self.prompt_tokens_at_first_call = int(prompt_tokens or 0)
+            self._note_prompt_static_dynamic_from_active_user_message()
+        if iteration == 1:
+            try:
+                from backend.services.step_invocation import mark_invocation_running
+
+                mark_invocation_running(self.step_invocation_id or None)
+            except Exception:
+                pass
         if tool_calls:
             self.note_llm_call_with_tools()
             if native_tool_calls is True:
@@ -450,6 +603,15 @@ class StepDiagnosticsTracker:
             entry["promptEvalMs"] = int(prompt_eval_ms)
         if eval_ms is not None:
             entry["evalMs"] = int(eval_ms)
+        tps = _eval_tok_per_sec(eval_n, eval_ms)
+        if tps is not None:
+            entry["evalTokPerSec"] = tps
+        try:
+            fit = getattr(state, "LAST_NUM_CTX_FIT", None)
+            if isinstance(fit, dict) and fit.get("requested"):
+                entry["numCtxCeiling"] = int(fit.get("effective") or fit.get("requested") or 0) or None
+        except Exception:
+            pass
         if truncated is not None:
             entry["truncated"] = bool(truncated)
         if model_used:
@@ -720,6 +882,11 @@ class StepDiagnosticsTracker:
             "forcedToolModeEffective": self.forced_tool_mode_effective,
             "textOnlyTurns": self.text_only_turns,
             "promptTokensAtFirstCall": self.prompt_tokens_at_first_call,
+            "promptTokensStaticAtFirstCall": self.prompt_tokens_static_at_first_call,
+            "promptTokensDynamicAtFirstCall": self.prompt_tokens_dynamic_at_first_call,
+            "workspaceRoot": self.workspace_root or None,
+            "workspaceFingerprint": self.workspace_fingerprint or None,
+            "stepInvocationId": self.step_invocation_id or None,
             "nativeToolCallRate": round(
                 self.native_tool_llm_calls / max(1, len(self.ollama_calls)),
                 3,
@@ -749,8 +916,22 @@ class StepDiagnosticsTracker:
             "events": self.events,
             "filePath": str(self.file_path),
         }
+        if self.retrieval_context_sources:
+            src = self.retrieval_context_sources
+            payload["semanticUsed"] = bool(src.get("semanticUsed"))
+            payload["semanticChunkCount"] = int(src.get("semanticChunkCount") or 0)
+            payload["qdrantIndexChunks"] = int(src.get("qdrantIndexChunks") or 0)
+            payload["retrievalContextSources"] = src
+        if self.semantic_hits:
+            payload["semanticHits"] = self.semantic_hits
+        if self.memory_hits_used:
+            payload["memoryHitsUsed"] = self.memory_hits_used
+        if self.retrieval_feedback:
+            payload["retrievalFeedback"] = self.retrieval_feedback
         if self.sampling:
             payload["sampling"] = dict(self.sampling)
+        if self.inference_capacity:
+            payload["inferenceCapacity"] = dict(self.inference_capacity)
         ollama_sum = sum(int(c.get("durationMs") or 0) for c in self.ollama_calls)
         # Overlapping waits / retries can sum above wall clock — never report more LLM time than the step.
         payload["ollamaMsTotal"] = min(ollama_sum, duration_ms) if duration_ms > 0 else ollama_sum
@@ -927,6 +1108,18 @@ class StepDiagnosticsTracker:
                 kind = str(last_step_outcome.get("needsUserKind") or "").strip()
                 if kind:
                     payload["needsUserKind"] = kind
+            try:
+                from backend.services.dev_autonomy import autonomy_snapshot
+
+                payload["devAutonomy"] = autonomy_snapshot()
+            except Exception:
+                pass
+            try:
+                from backend.services.step_file_snapshot import compute_files_changed_since_step_start
+
+                payload.update(compute_files_changed_since_step_start())
+            except Exception:
+                pass
         return payload
 
     def _flush_checkpoint(self, *, force: bool = False) -> None:
@@ -1047,6 +1240,29 @@ def start_step_trace(
         lane_before=lane,
         file_path=file_path,
     )
+    tracker.inference_capacity = capture_inference_capacity_snapshot()
+    try:
+        from backend.services.workspace_fingerprint import stamp_active_workspace
+
+        root, fp = stamp_active_workspace()
+        tracker.workspace_root = root
+        tracker.workspace_fingerprint = fp
+    except Exception:
+        pass
+    try:
+        from backend.services.step_invocation import accept_step_invocation
+
+        inv = accept_step_invocation(
+            trace_id=tracker.trace_id,
+            task_id=task_id,
+            agent=agent,
+            diagnostics_file=str(file_path),
+            workspace_fingerprint=tracker.workspace_fingerprint,
+            workspace_root=tracker.workspace_root,
+        )
+        tracker.step_invocation_id = inv.invocation_id
+    except Exception:
+        pass
     state.ACTIVE_STEP_DIAGNOSTICS = tracker
     add_system_log(
         "System",
@@ -1061,6 +1277,19 @@ def start_step_trace(
         diagnostics_file=str(tracker.file_path),
         force=True,
     )
+    try:
+        from backend.services.harness_events import emit_session_start
+
+        emit_session_start(
+            trace_id=tracker.trace_id,
+            task_id=task_id,
+            agent=agent,
+            lane=lane,
+            diagnostics_file=str(file_path),
+            workspace_fingerprint=tracker.workspace_fingerprint,
+        )
+    except Exception:
+        pass
     return tracker
 
 
@@ -1836,8 +2065,35 @@ def finalize_active_step_trace(
         agent_result=agent_result or state.LAST_AGENT_STEP_RESULT,
         last_step_outcome=outcome,
     )
+    try:
+        from backend.services.step_invocation import mark_invocation_terminal
+
+        mark_invocation_terminal(
+            f"{exit_reason}:{'ok' if ok else 'fail'}",
+            invocation_id=trace.step_invocation_id or None,
+        )
+    except Exception:
+        pass
     state.LAST_STEP_DIAGNOSTICS = summary
     state.ACTIVE_STEP_DIAGNOSTICS = None
+    try:
+        from backend.services.harness_events import emit_session_end, emit_step_exit
+
+        emit_session_end(
+            trace_id=str(summary.get("traceId") or ""),
+            task_id=str(summary.get("taskId") or ""),
+            exit_reason=str(summary.get("exitReason") or exit_reason),
+            ok=bool(summary.get("ok")),
+            duration_ms=int(summary.get("durationMs") or 0),
+        )
+        emit_step_exit(
+            trace_id=str(summary.get("traceId") or ""),
+            task_id=str(summary.get("taskId") or ""),
+            exit_reason=str(summary.get("exitReason") or exit_reason),
+            ok=bool(summary.get("ok")),
+        )
+    except Exception:
+        pass
     return summary
 
 

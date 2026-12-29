@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse, Response
 
 from backend import state
@@ -143,8 +143,12 @@ def export_features_pack_route(format: str = "md"):
 
 
 @router.post("/api/step")
-def trigger_agent_turn(payload: BriefPayload):
-    run_sprint_step(payload.brief, _chat_url(payload.ollama_url))
+def trigger_agent_turn(
+    payload: BriefPayload,
+    lean: bool = Query(False),
+    plan: bool = Query(False),
+):
+    run_sprint_step(payload.brief, _chat_url(payload.ollama_url), lean=lean, plan=plan)
     return build_state_response()
 
 

@@ -127,9 +127,10 @@ def assistant_message_to_chat_dict(message: Any) -> Dict[str, Any]:
             args = normalize_tool_arguments(args)
         elif not isinstance(args, dict):
             args = normalize_tool_arguments(args)
-        entry: Dict[str, Any] = {"function": {"name": name, "arguments": args or {}}}
-        if call_id:
-            entry["id"] = str(call_id)
+        entry: Dict[str, Any] = {
+            "id": str(call_id or f"call_{len(serialized)}"),
+            "function": {"name": name, "arguments": args or {}},
+        }
         serialized.append(entry)
     out = {"role": role, "content": content}
     if serialized:

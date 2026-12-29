@@ -193,6 +193,7 @@ class TestLooksLikeRawToolMarkup:
     def test_detects_mistral_and_invoke(self):
         assert looks_like_raw_tool_markup("[TOOL_CALLS] []")
         assert looks_like_raw_tool_markup('<invoke name="read_file">')
+        assert looks_like_raw_tool_markup("<tool_request><name>run_command</name></tool_request>")
         assert not looks_like_raw_tool_markup("## Summary\nA plan")
 
 

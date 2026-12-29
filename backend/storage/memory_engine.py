@@ -237,13 +237,12 @@ class SemanticMemoryEngine:
             "toolsUsed": list(tools_used or [])[:20],
             "files": list(files or [])[:12],
         }
-        category = "failure" if stop_reason in (
-            "duplicate_tool",
-            "tool_failure_stop",
-            "step_timeout",
-            "plan_exhausted",
-            "read_only_no_edits",
-        ) else "fix_pattern"
+        from backend.services.step_lesson_memory import (
+            should_merge_step_lesson_into_core_block,
+            step_lesson_category,
+        )
+
+        category = step_lesson_category(stop_reason or "")
         self.save_outcome(
             agent_id,
             lesson[:800],
@@ -257,7 +256,9 @@ class SemanticMemoryEngine:
 
             if get_workflow_settings().get("enableDevCoreMemoryBlock", True):
                 role = agent_id.split(":")[-1] if ":" in agent_id else agent_id
-                if role in ("Developer", "dev"):
+                if role in ("Developer", "dev") and should_merge_step_lesson_into_core_block(
+                    stop_reason or "", lesson
+                ):
                     bullet = lesson.strip().split("\n")[0][:200]
                     if bullet:
                         self.merge_lesson_into_core_block(

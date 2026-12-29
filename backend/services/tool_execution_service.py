@@ -559,6 +559,22 @@ def _emit_tool_end(
         end_payload["runCommandStatus"] = run_cmd_status
 
     publish_event("tool_end", end_payload)
+    try:
+        from backend.services.harness_events import emit_tool_harness
+
+        emit_tool_harness(
+            "tool_end",
+            event_id=event_id,
+            task_id=_resolve_task_id(task_id),
+            agent=agent_role,
+            tool_name=tool_name,
+            tool_args=safe_args,
+            tool_success=success,
+            duration_ms=duration_ms,
+            source=source,
+        )
+    except Exception:
+        pass
 
     append_global_tool_event(
         _build_history_event(
@@ -637,6 +653,29 @@ def execute_tool(
     event_id = str(uuid.uuid4())
 
     with _sprint_context(task_id, agent_role):
+        from backend.services.dev_autonomy import check_tool_allowed
+
+        allowed, block_msg = check_tool_allowed(
+            agent_role=agent_role,
+            tool_name=tool_name,
+            arguments=arguments,
+        )
+        if not allowed:
+            duration_ms = 0
+            return ToolExecutionResult(
+                tool_name=tool_name,
+                arguments=arguments,
+                safe_args=safe_args,
+                tool_output=block_msg,
+                success=False,
+                duration_ms=duration_ms,
+                timestamp=ts,
+                agent=agent_role,
+                agent_id=agent_id,
+                task_id=task_id,
+                source=source,
+                run_id=effective_run_id,
+            )
         arg_summary = summarize_tool_args(tool_name, arguments)
         log_prefix = {"manual": "Manual", "replay": "Replay", "agent": "Calling"}[source]
         add_system_log(agent_role, "info", f"{log_prefix} {tool_name} — {arg_summary}")
@@ -659,6 +698,20 @@ def execute_tool(
                 "source": source,
             },
         )
+        try:
+            from backend.services.harness_events import emit_tool_harness
+
+            emit_tool_harness(
+                "tool_start",
+                event_id=event_id,
+                task_id=_resolve_task_id(task_id),
+                agent=agent_role,
+                tool_name=tool_name,
+                tool_args=safe_args,
+                source=source,
+            )
+        except Exception:
+            pass
         if on_tool_executing:
             on_tool_executing(tool_name)
 
@@ -667,6 +720,30 @@ def execute_tool(
         success = False
         from_cache = False
         scope_blocked = False
+
+        if source == "agent" and tool_name in ("apply_patch", "write_file"):
+            from backend.services.workspace_fingerprint import workspace_write_guard_ok
+
+            guard_ok, guard_err = workspace_write_guard_ok()
+            if not guard_ok:
+                from backend.services.step_diagnostics import log_event
+
+                log_event("workspace_write_guard", guard_err[:240])
+                duration_ms = int((time.time() - started) * 1000)
+                return ToolExecutionResult(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    safe_args=safe_args,
+                    tool_output=guard_err,
+                    success=False,
+                    duration_ms=duration_ms,
+                    timestamp=ts,
+                    agent=agent_role,
+                    agent_id=agent_id,
+                    task_id=task_id,
+                    source=source,
+                    run_id=effective_run_id,
+                )
 
         if (
             source == "agent"

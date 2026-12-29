@@ -1507,24 +1507,17 @@ def build_task_prompt_legacy(task: Dict[str, Any], brief: str, *, agent_role: Op
 
         subtask_extra += build_feature_context_block(str(task["featureId"]))
 
-    prompt = (
+    from backend.services.prompt_sections import join_static_and_dynamic
+
+    static_prompt = (
         f"Project brief:\n{brief}\n"
         f"{build_dod_block()}\n"
     )
+    dynamic_prompt = ""
     from backend.services.task_working_context import format_working_context_for_prompt
 
     wc = format_working_context_for_prompt(task)
-    if wc:
-        prompt += wc + "\n"
-    try:
-        from backend.services.card_ledger import format_ledger_for_prompt
-
-        ledger_block = format_ledger_for_prompt(task)
-        if ledger_block:
-            prompt += ledger_block + "\n"
-    except Exception:
-        pass
-    prompt += (
+    static_prompt += (
         f"Task ID: {task['id']}\n"
         f"Title: {task.get('title', '')}\n"
         f"Description: {task.get('description', '')}\n"
@@ -1541,7 +1534,26 @@ def build_task_prompt_legacy(task: Dict[str, Any], brief: str, *, agent_role: Op
 
         shared = format_project_evidence_for_prompt()
         if shared:
-            prompt += "\n" + shared
+            static_prompt += "\n" + shared
+    except Exception:
+        pass
+
+    prompt = join_static_and_dynamic(static_prompt, dynamic_prompt)
+
+    def _dyn(frag: str) -> None:
+        nonlocal dynamic_prompt, prompt
+        if frag:
+            dynamic_prompt += frag if frag.endswith("\n") else frag + "\n"
+            prompt = join_static_and_dynamic(static_prompt, dynamic_prompt)
+
+    if wc:
+        _dyn(wc + "\n")
+    try:
+        from backend.services.card_ledger import format_ledger_for_prompt
+
+        ledger_block = format_ledger_for_prompt(task)
+        if ledger_block:
+            _dyn(ledger_block + "\n")
     except Exception:
         pass
 

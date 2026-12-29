@@ -19,6 +19,7 @@ from backend.services.refinement_audit import (
 from backend.services.sprint_speed_gates import latch_needs_po_auto_skip
 
 AUDIT_LANES = ("Needs PO", "In Progress", "Backlog", "Features")
+AUTO_MERGE_KINDS = frozenset({"exact_title", "same_edit_target"})
 EXPORT_DOMAIN_TOKENS = frozenset(
     {"export", "import", "share_intent", "json_export", "json_import", "share"}
 )
@@ -117,8 +118,19 @@ def _build_board_duplicate_clusters(tasks: List[Dict[str, Any]]) -> List[Dict[st
     uf = _UnionFind(ids)
     pair_scores: Dict[Tuple[str, str], Tuple[float, List[str]]] = {}
     pair_kind: Dict[Tuple[str, str], str] = {}
+    kind_rank = {
+        "exact_title": 5,
+        "same_edit_target": 4,
+        "same_primary_file": 3,
+        "dependency_overlap": 2,
+        "similar": 1,
+    }
 
     def link(a: str, b: str, score: float, reasons: List[str], kind: str) -> None:
+        prev = pair_kind.get((a, b))
+        if prev and kind_rank.get(prev, 0) >= kind_rank.get(kind, 0):
+            uf.union(a, b)
+            return
         uf.union(a, b)
         pair_scores[(a, b)] = (score, reasons)
         pair_scores[(b, a)] = (score, reasons)
@@ -216,6 +228,19 @@ def _build_board_duplicate_clusters(tasks: List[Dict[str, Any]]) -> List[Dict[st
                 }
             )
 
+        cluster_pair_kinds: List[str] = []
+        for mid in member_ids:
+            if mid == keep_id:
+                continue
+            pk = pair_kind.get((mid, keep_id)) or pair_kind.get((keep_id, mid)) or "similar"
+            cluster_pair_kinds.append(pk)
+        if "exact_title" in cluster_pair_kinds:
+            kind = "exact_title"
+        elif "same_edit_target" in cluster_pair_kinds:
+            kind = "same_edit_target"
+        elif "same_primary_file" in cluster_pair_kinds:
+            kind = "same_primary_file"
+
         clusters.append(
             {
                 "clusterId": f"board-dup-{cluster_idx}",
@@ -265,6 +290,54 @@ def duplicate_audit_summary() -> Dict[str, Any]:
     }
 
 
+def run_auto_duplicate_merge() -> Dict[str, Any]:
+    """Merge high-confidence duplicate clusters at sprint/backlog preflight."""
+    from backend.services.feature_similarity import merge_duplicate_into_canonical
+    from backend.services.project_service import save_current_project_state
+
+    report = audit_board_duplicates()
+    merged: List[str] = []
+    deferred: List[str] = []
+    for cluster in report.get("clusters") or []:
+        kind = str(cluster.get("matchKind") or "")
+        if kind not in AUTO_MERGE_KINDS:
+            continue
+        keep_id = str(cluster.get("suggestedKeepTaskId") or "")
+        keep = find_task_by_id(keep_id)
+        if not keep:
+            continue
+        for tid in cluster.get("removableTaskIds") or []:
+            dup = find_task_by_id(str(tid))
+            if not dup:
+                continue
+            _changed, ok = merge_duplicate_into_canonical(dup, keep)
+            if ok:
+                merged.append(str(tid))
+            else:
+                deferred.append(str(tid))
+
+    if merged:
+        save_current_project_state(force_board=True)
+        try:
+            from backend.services.file_blocker import reconcile_file_blockers_from_board
+
+            reconcile_file_blockers_from_board()
+        except Exception:
+            pass
+        add_system_log(
+            "System",
+            "info",
+            f"Duplicate preflight: auto-merged {len(merged)} card(s) into canonical owners",
+        )
+
+    return {
+        "ok": True,
+        "mergedTaskIds": merged,
+        "deferredTaskIds": deferred,
+        "clustersScanned": len(report.get("clusters") or []),
+    }
+
+
 def apply_board_duplicate_audit(
     *,
     apply_recommended: bool = False,
@@ -301,6 +374,16 @@ def apply_board_duplicate_audit(
         if lane not in AUDIT_LANES and lane != "Blocked":
             skipped.append(tid)
             continue
+
+        keep_task = find_task_by_id(keep_id)
+        if keep_task:
+            from backend.services.feature_similarity import merge_duplicate_into_canonical
+
+            _changed, merged_ok = merge_duplicate_into_canonical(task, keep_task)
+            if merged_ok:
+                publish_board_update(tid, source="duplicate_audit")
+                blocked.append(tid)
+                continue
 
         cluster = cluster_by_tid.get(tid) or {}
         cluster_id = str(cluster.get("clusterId") or "")

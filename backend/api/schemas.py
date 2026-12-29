@@ -236,6 +236,10 @@ class WorkflowSettingsPayload(BaseModel):
     planOutlineMaxLlmIterations: Optional[int] = None
     planOutlineExploreMaxIterations: Optional[int] = None
     planOutlineNumPredict: Optional[int] = None
+    planOutlineModel: Optional[str] = None
+    planOutlineNumCtx: Optional[int] = None
+    planOutlineSkipExploreWhenConstrained: Optional[bool] = None
+    llmChatSmokeTest: Optional[bool] = None
     requireBacklogApproval: Optional[bool] = None
     requireCodeReview: Optional[bool] = None
     requireDevVerification: Optional[bool] = None
@@ -254,6 +258,7 @@ class WorkflowSettingsPayload(BaseModel):
     identicalSuccessWriteLimit: Optional[int] = None
     maxInCardLintFixes: Optional[int] = None
     maxLintFanoutCards: Optional[int] = None
+    implementerMaxLintFanoutCards: Optional[int] = None
     lintFanoutThreshold: Optional[int] = None
     enableBackupModelOnStuck: Optional[bool] = None
     backupModelStuckSteps: Optional[int] = None
@@ -330,7 +335,10 @@ class WorkflowSettingsPayload(BaseModel):
     llmBaseUrl: Optional[str] = None
     llmApiKey: Optional[str] = None
     embedProvider: Optional[str] = None
+    embedProviderPreset: Optional[str] = None
     embedBaseUrl: Optional[str] = None
+    openRouterHttpReferer: Optional[str] = None
+    openRouterAppTitle: Optional[str] = None
     ollamaNumCtx: Optional[int] = None
     ollamaNumCtxByRole: Optional[Dict[str, int]] = None
     ollamaNumCtxAuto: Optional[bool] = None
@@ -368,6 +376,8 @@ class WorkflowSettingsPayload(BaseModel):
     enableSemanticSprintContext: Optional[bool] = None
     enableHybridSearch: Optional[bool] = None
     semanticMinScore: Optional[float] = None
+    memoryMinScore: Optional[float] = None
+    enableSemanticRerank: Optional[bool] = None
     semanticSprintTopK: Optional[int] = None
     sprintFileContextMode: Optional[str] = None
     enableObservationSummaries: Optional[bool] = None
@@ -408,6 +418,7 @@ class WorkflowSettingsPayload(BaseModel):
     devPatchModel: Optional[str] = None
     maxToolsPerLlmTurn: Optional[int] = None
     enableStepLessonMemory: Optional[bool] = None
+    stepLessonMemoryOnSuccess: Optional[bool] = None
     enableDevCoreMemoryBlock: Optional[bool] = None
     enableCardLedger: Optional[bool] = None
     enableDevIdeation: Optional[bool] = None
@@ -437,6 +448,8 @@ class WorkflowSettingsPayload(BaseModel):
     discordBotAllowedUserIds: Optional[List[str]] = None
     discordModelPresetFast: Optional[str] = None
     discordModelPresetQuality: Optional[str] = None
+    devBenchmarkMinToolsCapable: Optional[int] = None
+    devBenchmarkMinNativeCapable: Optional[float] = None
     requireAcChecklistForDone: Optional[bool] = None
     confirmSimulationFallback: Optional[bool] = None
     simulationConfirmSeconds: Optional[int] = None

@@ -13,6 +13,8 @@ import requests
 
 DEFAULT_OLLAMA_URL = "http://localhost:11434"
 DEFAULT_LMSTUDIO_URL = "http://localhost:1234/v1"
+DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1"
+DEFAULT_HF_EMBED_URL = "https://router.huggingface.co/v1"
 
 # Most sprint/chat payloads still default `ollama_url` to these values, so they cannot
 # be treated as a deliberate per-request override of a configured provider.
@@ -22,12 +24,35 @@ PROVIDER_OLLAMA = "ollama"
 PROVIDER_OPENAI_COMPAT = "openai_compat"
 PRESET_OLLAMA = "ollama"
 PRESET_LMSTUDIO = "lmstudio"
+PRESET_OPENROUTER = "openrouter"
 PRESET_CUSTOM = "custom"
+EMBED_PRESET_OLLAMA = "ollama"
+EMBED_PRESET_OPENAI = "openai_compat"
+EMBED_PRESET_HUGGINGFACE = "huggingface"
 
 PRESET_DEFAULTS: Dict[str, Dict[str, str]] = {
     PRESET_OLLAMA: {"llmProvider": PROVIDER_OLLAMA, "llmBaseUrl": DEFAULT_OLLAMA_URL},
     PRESET_LMSTUDIO: {"llmProvider": PROVIDER_OPENAI_COMPAT, "llmBaseUrl": DEFAULT_LMSTUDIO_URL},
+    PRESET_OPENROUTER: {"llmProvider": PROVIDER_OPENAI_COMPAT, "llmBaseUrl": DEFAULT_OPENROUTER_URL},
     PRESET_CUSTOM: {"llmProvider": PROVIDER_OPENAI_COMPAT, "llmBaseUrl": DEFAULT_LMSTUDIO_URL},
+}
+
+EMBED_PRESET_DEFAULTS: Dict[str, Dict[str, str]] = {
+    EMBED_PRESET_OLLAMA: {
+        "embedProvider": PROVIDER_OLLAMA,
+        "embedBaseUrl": DEFAULT_OLLAMA_URL,
+        "embedModel": "nomic-embed-text",
+    },
+    EMBED_PRESET_OPENAI: {
+        "embedProvider": PROVIDER_OPENAI_COMPAT,
+        "embedBaseUrl": DEFAULT_LMSTUDIO_URL,
+        "embedModel": "nomic-embed-text",
+    },
+    EMBED_PRESET_HUGGINGFACE: {
+        "embedProvider": PROVIDER_OPENAI_COMPAT,
+        "embedBaseUrl": DEFAULT_HF_EMBED_URL,
+        "embedModel": "sentence-transformers/all-MiniLM-L6-v2",
+    },
 }
 
 
@@ -323,6 +348,57 @@ class OllamaProvider(LlmProvider):
             return False
 
 
+def _canonical_model_slug(model: str) -> str:
+    lowered = str(model or "").strip().lower()
+    return lowered.rsplit("/", 1)[-1]
+
+
+def model_rejects_is_error_field(model: str) -> bool:
+    """Kimi-family APIs reject is_error on tool results (claw MODEL_COMPATIBILITY)."""
+    return "kimi" in _canonical_model_slug(model)
+
+
+def is_reasoning_model(model: str) -> bool:
+    slug = _canonical_model_slug(model)
+    if slug.startswith(("o1", "o3", "o4")):
+        return True
+    if slug.startswith("grok-3-mini"):
+        return True
+    if slug.startswith(("qwq", "qwen-qwq")) or "thinking" in slug:
+        return True
+    if slug.startswith("qwen3-") and slug.endswith("-thinking"):
+        return True
+    return False
+
+
+def uses_max_completion_tokens(model: str) -> bool:
+    slug = _canonical_model_slug(model)
+    return slug.startswith("gpt-5") or slug.startswith("gpt-6")
+
+
+def apply_openai_compat_request_rules(model: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip unsupported fields and rename token limits per provider quirks."""
+    out = dict(payload)
+    if is_reasoning_model(model):
+        for key in ("temperature", "top_p", "frequency_penalty", "presence_penalty"):
+            out.pop(key, None)
+    if uses_max_completion_tokens(model) and "max_tokens" in out:
+        out["max_completion_tokens"] = out.pop("max_tokens")
+    if model_rejects_is_error_field(model):
+        messages = out.get("messages")
+        if isinstance(messages, list):
+            cleaned: List[Dict[str, Any]] = []
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    cleaned.append(msg)
+                    continue
+                item = dict(msg)
+                item.pop("is_error", None)
+                cleaned.append(item)
+            out["messages"] = cleaned
+    return out
+
+
 class OpenAICompatProvider(LlmProvider):
     provider_id = PROVIDER_OPENAI_COMPAT
     capabilities = ProviderCapabilities(
@@ -333,7 +409,11 @@ class OpenAICompatProvider(LlmProvider):
     )
 
     def __init__(self, base_url: str, *, api_key: str = "", timeout_sec: float = 300.0):
-        super().__init__(ensure_openai_base(base_url), api_key=api_key or "lm-studio", timeout_sec=timeout_sec)
+        base = ensure_openai_base(base_url)
+        key = (api_key or "").strip()
+        if not key and "openrouter.ai" not in base.lower():
+            key = "lm-studio"
+        super().__init__(base, api_key=key, timeout_sec=timeout_sec)
         self._loaded_model: Optional[str] = None
         self._loaded_context: Optional[int] = None
 
@@ -341,6 +421,18 @@ class OpenAICompatProvider(LlmProvider):
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        if "openrouter.ai" in self.base_url.lower():
+            try:
+                from backend.services.workflow_settings import get_workflow_settings
+
+                ws = get_workflow_settings()
+                headers["HTTP-Referer"] = str(
+                    ws.get("openRouterHttpReferer") or "http://127.0.0.1:6767"
+                ).strip()
+                headers["X-Title"] = str(ws.get("openRouterAppTitle") or "AllHands").strip()
+            except Exception:
+                headers["HTTP-Referer"] = "http://127.0.0.1:6767"
+                headers["X-Title"] = "AllHands"
         return headers
 
     def list_models(self) -> List[str]:
@@ -385,6 +477,7 @@ class OpenAICompatProvider(LlmProvider):
             payload["tools"] = list(tools)
         if opts.get("num_predict") is not None:
             payload["max_tokens"] = int(opts["num_predict"])
+        payload = apply_openai_compat_request_rules(model, payload)
         response = requests.post(
             f"{self.base_url}/chat/completions",
             headers=self._headers(),
@@ -724,6 +817,15 @@ def apply_llm_preset(preset: str) -> Dict[str, str]:
     return dict(PRESET_DEFAULTS.get(key) or PRESET_DEFAULTS[PRESET_OLLAMA])
 
 
+def apply_embed_preset(preset: str) -> Dict[str, str]:
+    key = str(preset or EMBED_PRESET_OLLAMA).strip().lower()
+    return dict(EMBED_PRESET_DEFAULTS.get(key) or EMBED_PRESET_DEFAULTS[EMBED_PRESET_OLLAMA])
+
+
+def is_openrouter_url(url: str) -> bool:
+    return "openrouter.ai" in str(url or "").lower()
+
+
 def _normalize_url(url: str) -> str:
     return (url or "").strip().rstrip("/").lower()
 
@@ -740,6 +842,10 @@ def infer_provider_from_url(url: str, fallback: str = PROVIDER_OLLAMA) -> str:
     if ":11434" in raw:
         return PROVIDER_OLLAMA
     if ":1234" in raw:
+        return PROVIDER_OPENAI_COMPAT
+    if "openrouter.ai" in raw:
+        return PROVIDER_OPENAI_COMPAT
+    if "huggingface.co" in raw:
         return PROVIDER_OPENAI_COMPAT
     return fallback or PROVIDER_OLLAMA
 
@@ -763,6 +869,10 @@ def normalize_llm_provider_settings(data: Dict[str, Any]) -> Dict[str, Any]:
         data["llmProvider"] = PROVIDER_OPENAI_COMPAT
         if not url:
             data["llmBaseUrl"] = DEFAULT_LMSTUDIO_URL
+    elif preset == PRESET_OPENROUTER:
+        data["llmProvider"] = PROVIDER_OPENAI_COMPAT
+        if not url or is_legacy_ollama_default(url):
+            data["llmBaseUrl"] = DEFAULT_OPENROUTER_URL
     elif preset == PRESET_CUSTOM:
         data["llmProvider"] = PROVIDER_OPENAI_COMPAT
     elif preset == PRESET_OLLAMA or not preset:
@@ -791,6 +901,9 @@ def chat_config(*, override_url: Optional[str] = None, ws: Optional[Dict[str, An
     if preset == PRESET_LMSTUDIO:
         provider = PROVIDER_OPENAI_COMPAT
         url = url or DEFAULT_LMSTUDIO_URL
+    elif preset == PRESET_OPENROUTER:
+        provider = PROVIDER_OPENAI_COMPAT
+        url = url or DEFAULT_OPENROUTER_URL
     elif preset == PRESET_CUSTOM:
         provider = PROVIDER_OPENAI_COMPAT
     override = str(override_url or "").strip()
@@ -811,7 +924,21 @@ def chat_config(*, override_url: Optional[str] = None, ws: Optional[Dict[str, An
 
 def embed_config(*, override_url: Optional[str] = None, ws: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     data = ws if ws is not None else _settings()
+    embed_preset = str(data.get("embedProviderPreset") or "").strip().lower()
+    if embed_preset in EMBED_PRESET_DEFAULTS:
+        merged = {**data, **apply_embed_preset(embed_preset)}
+        data = merged
     mode = str(data.get("embedProvider") or PROVIDER_OLLAMA).strip().lower()
+    if mode in ("huggingface", "hf", EMBED_PRESET_HUGGINGFACE):
+        mode = PROVIDER_OPENAI_COMPAT
+        url = str(data.get("embedBaseUrl") or DEFAULT_HF_EMBED_URL).strip()
+        return {
+            "provider": PROVIDER_OPENAI_COMPAT,
+            "baseUrl": ensure_openai_base(url),
+            "apiKey": str(data.get("llmApiKey") or "").strip(),
+            "timeoutSec": _timeout_from_settings(data),
+            "preset": embed_preset or EMBED_PRESET_HUGGINGFACE,
+        }
     if mode == "inherit":
         cfg = chat_config(override_url=override_url, ws=data)
         return cfg

@@ -38,6 +38,7 @@ def prepare_tool_output_parts(
     cap = max_tool_output_chars_for_llm()
     text = str(tool_output or "")
 
+    truncated = False
     if tool_name == "read_file" and path:
         from backend import state
         from backend.agents.task_context import get_task_lane
@@ -50,6 +51,10 @@ def prepare_tool_output_parts(
             agent_role=state.ACTIVE_SPRINT_AGENT,
             task_lane=task_lane,
         )
+        if len(text) > cap:
+            truncated = True
+    if tool_name == "grep" and len(text) > cap:
+        truncated = True
 
     if tool_name == "run_command" and "## Problems" in text and len(text) > cap:
         problems_idx = text.find("## Problems")
@@ -63,7 +68,32 @@ def prepare_tool_output_parts(
             tail_parts = chunk_tool_output("run_command", raw_tail, tail_cap)
             return [head + tail_parts[0]] + tail_parts[1:]
 
-    return chunk_tool_output(tool_name, text, cap)
+    parts = chunk_tool_output(tool_name, text, cap)
+    if tool_name == "read_file" and path:
+        from backend.services.tool_output_footer import append_read_file_footer
+
+        offset = None
+        limit = None
+        parts[-1] = append_read_file_footer(
+            parts[-1],
+            path=path,
+            offset=offset,
+            limit=limit,
+            truncated=truncated or len(parts) > 1,
+        )
+    if tool_name == "grep" and parts:
+        from backend.services.tool_output_footer import append_grep_footer
+
+        pattern = ""
+        parts[-1] = append_grep_footer(
+            parts[-1],
+            pattern=pattern,
+            truncated=truncated or len(parts) > 1,
+            shown_lines=len(parts[-1].splitlines()),
+        )
+    if len(parts) == 1:
+        return parts
+    return parts
 
 
 def truncate_tool_output_for_llm(tool_name: str, tool_output: str, *, path: Optional[str] = None) -> str:

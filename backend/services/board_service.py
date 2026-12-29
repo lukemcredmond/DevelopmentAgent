@@ -379,6 +379,9 @@ def _enrich_task_from_po(raw: Dict[str, Any]) -> Dict[str, Any]:
     from backend.services.po_task_paths import stamp_write_paths_on_po_task
 
     stamp_write_paths_on_po_task(task)
+    from backend.services.owning_file import stamp_owning_file_on_task
+
+    stamp_owning_file_on_task(task)
     return task
 
 
@@ -565,6 +568,34 @@ def append_backlog_tasks(
                     remapped.append(ref_str)
             task["blockedBy"] = remapped
 
+            requester = _resolve_reuse_requester(source_id, task)
+            from backend.services.owning_file import (
+                find_open_owner_for_path,
+                resolve_task_owning_file,
+                stamp_owning_file_on_task,
+            )
+
+            stamp_owning_file_on_task(task)
+            owning_path = resolve_task_owning_file(task)
+            exclude_for_owner = batch_ids | {str(t["id"]) for t in added_tasks}
+            if owning_path:
+                file_owner = find_open_owner_for_path(
+                    owning_path,
+                    prior_candidates + added_tasks,
+                    exclude_ids=exclude_for_owner,
+                )
+                if file_owner:
+                    msg = apply_same_request_reuse(
+                        requester,
+                        file_owner,
+                        score=1.0,
+                        reasons=[f"same owning file `{owning_path}`"],
+                        duplicate=task,
+                    )
+                    if "Deferred duplicate merge" not in msg:
+                        reused_msgs.append(msg)
+                        continue
+
             match_result = find_same_request_match(
                 task,
                 exclude_ids=batch_ids | {str(t["id"]) for t in added_tasks},
@@ -572,15 +603,16 @@ def append_backlog_tasks(
             )
             if match_result:
                 match, score, reasons = match_result
-                requester = _resolve_reuse_requester(source_id, task)
                 msg = apply_same_request_reuse(
                     requester,
                     match,
                     score=score,
                     reasons=reasons,
+                    duplicate=task,
                 )
-                reused_msgs.append(msg)
-                continue
+                if "Deferred duplicate merge" not in msg:
+                    reused_msgs.append(msg)
+                    continue
 
             if source_id:
                 related = list(task.get("relatedTaskIds") or [])

@@ -549,11 +549,13 @@ export default function SettingsSlideOver({
                 <select
                   value={state.workflowSettings?.llmProviderPreset || 'ollama'}
                   onChange={(e) => {
-                    const preset = e.target.value as 'ollama' | 'lmstudio' | 'custom'
+                    const preset = e.target.value as 'ollama' | 'lmstudio' | 'openrouter' | 'custom'
                     const nextUrl =
                       preset === 'ollama'
                         ? 'http://localhost:11434'
-                        : 'http://localhost:1234/v1'
+                        : preset === 'openrouter'
+                          ? 'https://openrouter.ai/api/v1'
+                          : 'http://localhost:1234/v1'
                     const provider = preset === 'ollama' ? 'ollama' : 'openai_compat'
                     onOllamaUrlChange(nextUrl)
                     onWorkflowSettingsChange({
@@ -566,6 +568,7 @@ export default function SettingsSlideOver({
                 >
                   <option value="ollama">Ollama</option>
                   <option value="lmstudio">LM Studio</option>
+                  <option value="openrouter">OpenRouter (cloud)</option>
                   <option value="custom">OpenAI-compatible (custom)</option>
                 </select>
               </label>
@@ -592,7 +595,8 @@ export default function SettingsSlideOver({
                 </p>
               )}
               {(state.workflowSettings?.llmProviderPreset === 'custom' ||
-                state.workflowSettings?.llmProviderPreset === 'lmstudio') && (
+                state.workflowSettings?.llmProviderPreset === 'lmstudio' ||
+                state.workflowSettings?.llmProviderPreset === 'openrouter') && (
                 <label className="block">
                   <span className="text-[10px] text-cat-subtext mb-0.5 inline-flex items-center">
                     LLM API KEY

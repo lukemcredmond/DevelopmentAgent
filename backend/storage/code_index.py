@@ -126,6 +126,31 @@ def _rrf_fuse(
     return ordered[:limit]
 
 
+def _lexical_rerank_hits(
+    query: str,
+    hits: List[Dict[str, Any]],
+    *,
+    limit: int,
+) -> List[Dict[str, Any]]:
+    """Second-stage rerank: blend retrieval score with query term overlap (no extra model)."""
+    if not hits or limit <= 0:
+        return []
+    q_words = set(re.findall(r"\w+", (query or "").lower()))
+    if not q_words:
+        return hits[:limit]
+    reranked: List[Dict[str, Any]] = []
+    for hit in hits:
+        blob = f"{hit.get('path') or ''} {hit.get('content') or ''}".lower()
+        c_words = set(re.findall(r"\w+", blob))
+        overlap = len(q_words & c_words) / max(1, len(q_words))
+        base = float(hit.get("score") or 0)
+        item = dict(hit)
+        item["rerankScore"] = round(base + overlap * 0.5, 6)
+        reranked.append(item)
+    reranked.sort(key=lambda h: float(h.get("rerankScore") or 0), reverse=True)
+    return reranked[:limit]
+
+
 def _mmr_path_diverse(hits: List[Dict[str, Any]], *, top_k: int) -> List[Dict[str, Any]]:
     """Prefer path diversity while keeping score order (simple MMR-style)."""
     if top_k <= 0 or not hits:
@@ -679,31 +704,36 @@ def build_semantic_sprint_context(
     max_chars: int = 4000,
     *,
     top_k_override: Optional[int] = None,
-) -> tuple[str, List[str]]:
+) -> tuple[str, List[str], List[Dict[str, Any]]]:
     """Inject top semantic index chunks for a sprint task when index is available."""
     from backend.services.workflow_settings import get_workflow_settings
 
     ws = get_workflow_settings()
     if not ws.get("enableSemanticSearch", True) or ws.get("enableSemanticSprintContext", True) is False:
-        return "", []
+        return "", [], []
 
     engine = CodeIndexEngine()
     status = engine.index_status()
     if not status.get("chunks"):
-        return "", []
+        return "", [], []
 
     title = str(task.get("title") or "").strip()
     desc = str(task.get("description") or "").strip()
     query = "\n".join(part for part in (title, desc) if part)[:600]
     if not query:
-        return "", []
+        return "", [], []
 
     if top_k_override is not None:
         top_k = max(1, int(top_k_override))
     else:
         top_k = max(1, int(ws.get("semanticSprintTopK") or 5))
     min_score = float(ws.get("semanticMinScore") if ws.get("semanticMinScore") is not None else 0.35)
-    raw = engine.search(query, limit=max(top_k * 3, 8))
+    fetch_limit = max(top_k * 3, 8)
+    if ws.get("enableSemanticRerank"):
+        fetch_limit = max(top_k * 5, 20)
+    raw = engine.search(query, limit=fetch_limit)
+    if ws.get("enableSemanticRerank") and raw:
+        raw = _lexical_rerank_hits(query, raw, limit=max(top_k * 3, 8))
     # Dense cosine scores are typically 0–1; RRF fused scores are small (~0.03).
     # Apply min_score only to dense-only hits; for hybrid/RRF keep relative ranking.
     filtered: List[Dict[str, Any]] = []
@@ -720,7 +750,18 @@ def build_semantic_sprint_context(
 
     results = filter_semantic_index_hits(_mmr_path_diverse(filtered or raw, top_k=top_k))
     if not results:
-        return "", []
+        return "", [], []
+
+    hit_details = [
+        {
+            "path": str(h.get("path") or ""),
+            "score": round(float(h.get("score") or 0), 4),
+            "source": str(h.get("source") or "dense"),
+            "denseScore": h.get("denseScore"),
+            "rerankScore": h.get("rerankScore"),
+        }
+        for h in results
+    ]
 
     # Light retrieval feedback: log when dense hits sit near/under the score floor
     try:
@@ -778,5 +819,5 @@ def build_semantic_sprint_context(
             paths.append(path)
 
     if not blocks:
-        return "", []
-    return header + "\n\n".join(blocks) + "\n", paths
+        return "", [], []
+    return header + "\n\n".join(blocks) + "\n", paths, hit_details

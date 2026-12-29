@@ -15,6 +15,10 @@ DEFAULT_WORKFLOW_SETTINGS: Dict[str, Any] = {
     "planOutlineMaxLlmIterations": 16,
     "planOutlineExploreMaxIterations": 3,
     "planOutlineNumPredict": 4096,
+    "planOutlineModel": "",
+    "planOutlineNumCtx": 8192,
+    "planOutlineSkipExploreWhenConstrained": True,
+    "llmChatSmokeTest": False,
     "requireBacklogApproval": False,
     "requireCodeReview": False,
     "requireToolApproval": False,
@@ -42,6 +46,7 @@ DEFAULT_WORKFLOW_SETTINGS: Dict[str, Any] = {
     # Hybrid lint fan-out: keep a small in-card budget; spawn related Backlog cards for the rest.
     "maxInCardLintFixes": 5,
     "maxLintFanoutCards": 8,
+    "implementerMaxLintFanoutCards": 4,
     "lintFanoutThreshold": 6,
     "enableBackupModelOnStuck": True,
     "backupModelStuckSteps": 2,
@@ -185,7 +190,10 @@ DEFAULT_WORKFLOW_SETTINGS: Dict[str, Any] = {
     "llmBaseUrl": "http://localhost:11434",
     "llmApiKey": "",
     "embedProvider": "ollama",
+    "embedProviderPreset": "ollama",
     "embedBaseUrl": "http://localhost:11434",
+    "openRouterHttpReferer": "http://127.0.0.1:6767",
+    "openRouterAppTitle": "AllHands",
     "ollamaNumCtx": 12288,
     # Optional per-role override map {po,dev,cr,qa}; unset roles use sensible defaults.
     "ollamaNumCtxByRole": {},
@@ -246,6 +254,8 @@ DEFAULT_WORKFLOW_SETTINGS: Dict[str, Any] = {
     "enableHybridSearch": True,
     "semanticMinScore": 0.35,
     "semanticSprintTopK": 3,
+    "memoryMinScore": 0.35,
+    "enableSemanticRerank": False,
     # excerpt = paths + short signatures (default); full = whole file bodies.
     "sprintFileContextMode": "excerpt",
     "enableObservationSummaries": True,
@@ -279,6 +289,8 @@ DEFAULT_WORKFLOW_SETTINGS: Dict[str, Any] = {
     # num_predict cap after plan/text-only rejection until a tool call succeeds.
     "devTextRejectNumPredict": 512,
     "enableStepLessonMemory": True,
+    # When false (default), skip SQLite step lessons for completed_with_writes and similar success exits.
+    "stepLessonMemoryOnSuccess": False,
     # Pinned Dev core memory block (always injected; lessons merge into it).
     "enableDevCoreMemoryBlock": True,
     # Off by default: it adds one extra Ollama call per step.
@@ -307,6 +319,9 @@ DEFAULT_WORKFLOW_SETTINGS: Dict[str, Any] = {
     "discordBotAllowedUserIds": [],
     "discordModelPresetFast": "qwen2.5-coder:7b",
     "discordModelPresetQuality": "qwen2.5-coder:14b",
+    # Dev routing: benchmark row must meet these to treat a non-coder-named model as tool-capable.
+    "devBenchmarkMinToolsCapable": 70,
+    "devBenchmarkMinNativeCapable": 0.35,
     "requireAcChecklistForDone": False,
     "confirmSimulationFallback": True,
     "simulationConfirmSeconds": 10,
@@ -317,6 +332,17 @@ DEFAULT_WORKFLOW_SETTINGS: Dict[str, Any] = {
     "duplicateRunCommandPolicy": "strict",
     # GVS5H-style per-card ledger (plan.md / notes.md / tasks.json) injected before transcript.
     "enableCardLedger": True,
+    # scrum = full PO/Dev/CR/QA; lean = Developer-only minimal prompt (claw-analog style).
+    "devHarnessMode": "scrum",
+    # NDJSON harness-events.ndjson + SSE type harness_event (CLI/CI).
+    "enableHarnessEventStream": True,
+    "harnessEventStreamPath": "",
+    # Droid-style Dev autonomy: low | medium | high; plan = read-only Dev step (no writes).
+    "devAutonomyLevel": "high",
+    "devAgentMode": "build",
+    # Optional git worktree per card for safe parallel Dev (requires git repo).
+    "enableCardWorktrees": False,
+    "cardWorktreeBaseDir": ".agent-worktrees",
     # First Dev visit: no-code brainstorm into notes.md before Explore/Patch.
     "enableDevIdeation": True,
     # Failing subprocess lint/test overrides Done even if the agent claims solved.
@@ -472,6 +498,32 @@ def plan_outline_num_predict(ws: Dict[str, Any] | None = None) -> int:
     settings = ws if ws is not None else get_workflow_settings()
     n = int(settings.get("planOutlineNumPredict") or 4096)
     return max(1024, min(8192, n))
+
+
+def plan_outline_num_ctx_cap(ws: Dict[str, Any] | None = None) -> int:
+    """Upper num_ctx for markdown plan outline steps (before VRAM auto-clamp)."""
+    settings = ws if ws is not None else get_workflow_settings()
+    global_ctx = max(1024, int(settings.get("ollamaNumCtx") or 8192))
+    cap = int(settings.get("planOutlineNumCtx") or 8192)
+    cap = max(2048, min(global_ctx, cap))
+    return cap
+
+
+def resolve_plan_outline_num_ctx(ws: Dict[str, Any] | None = None) -> int:
+    """Effective num_ctx ceiling for markdown plan outline write/refine."""
+    settings = ws if ws is not None else get_workflow_settings()
+    cap = plan_outline_num_ctx_cap(settings)
+    if not settings.get("ollamaNumCtxAuto"):
+        return cap
+    from backend.services.agent_efficiency import plan_outline_model_name
+    from backend.services.prompt_budget import vram_fit_num_ctx
+
+    model = plan_outline_model_name(settings)
+    try:
+        fit = vram_fit_num_ctx(cap, role="po", model=model or None, settings=settings)
+        return max(2048, int(fit.get("numCtx") or cap))
+    except Exception:
+        return cap
 
 
 def resolve_ollama_think(
